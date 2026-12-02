@@ -17,7 +17,7 @@ Audio and transcripts stay in memory.
 """
 import asyncio, base64, json, logging, sys, time
 from concurrent.futures import ThreadPoolExecutor
-sys.path.insert(0, "/opt/stacks/minicpm-duplex-poc/tyger")
+sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 
 import numpy as np
 from aiohttp import web, WSMsgType
@@ -27,7 +27,8 @@ from tygerrt.rules import frame_energy
 from tygerrt.engine import EarsEngine
 from tygerrt.session import EarsSession
 
-BUNDLE = "/opt/stacks/minicpm-duplex-poc/tyger/bundle"
+import os
+BUNDLE = os.environ.get("TYGER_BUNDLE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bundle"))
 SLOTS = 4
 FALLBACK_QUIET_S = 1.2     # end a turn after this much quiet when the endpoint head stays unsure
 log = logging.getLogger("tyger-svc")
@@ -193,7 +194,7 @@ def main():
     app = web.Application()
     app.router.add_get("/ws", svc.ws)
     app.router.add_get("/health", health)
-    web.run_app(app, host="127.0.0.1", port=8890, print=None)
+    web.run_app(app, host=os.environ.get("TYGER_HOST", "127.0.0.1"), port=int(os.environ.get("TYGER_PORT", "8890")), print=None)
 
 
 if __name__ == "__main__":

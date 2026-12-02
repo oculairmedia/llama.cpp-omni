@@ -79,3 +79,14 @@ Known rough edges: the voice sometimes starts guessing before the answer arrives
 
 A Letta Code agent (`voice-worker`) was created but not used: its shell could not be removed
 with toolset or deny settings, and a speech-driven agent must not have a shell.
+
+## Tyger on a second machine
+
+Tyger runs on the Windows workstation's RTX 2080 Ti (192.168.50.247:8890), freeing ~2.5 GB on the
+voice host's 3090. `tyger/start-windows.bat` pins it by GPU UUID (PyTorch numbers the GPUs
+differently from nvidia-smi), binds 0.0.0.0, and runs as the `TygerService` scheduled task at logon.
+A firewall rule allows port 8890 from the voice host only. Its venv inherits the system torch
+(2.7.1+cu126) and adds transformers 5.24; the system Python is untouched.
+Measured: a hop round trip over the LAN is 66 ms median, 94 ms p90 (budget 320 ms). Handoff and
+barge-in behave as they did locally. The proxy uses `VOICE_TYGER_URL`; if the box is down it falls
+back to the energy timer and Fluid.

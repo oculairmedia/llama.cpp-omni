@@ -30,7 +30,7 @@ import voice_worker
 STT_URL = os.environ.get("VOICE_STT_URL", "http://127.0.0.1:8882/v1/audio/transcriptions")
 # Tyger turn-taking service (endpoint + transcript + echo-aware barge-in). Empty disables it;
 # the energy cutter + Fluid STT path is the fallback when it is off or unreachable.
-TYGER_URL = os.environ.get("VOICE_TYGER_URL", "ws://127.0.0.1:8890/ws")
+TYGER_URL = os.environ.get("VOICE_TYGER_URL", "ws://192.168.50.247:8890/ws")
 ROUTER_MODEL = os.environ.get("VOICE_ROUTER_MODEL", "claude-haiku-5-5")
 SR = 16000
 SPEECH_RMS = 0.004        # frame energy treated as speech (post-AGC browser audio)
