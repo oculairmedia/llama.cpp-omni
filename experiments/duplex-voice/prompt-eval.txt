@@ -1,0 +1,31 @@
+default en_time 0.54 | It’s nine thirty in the
+
+ morning. Do you have a meeting coming up soon? It's nine thirty in the morning. Do you have any meetings coming up soon?
+default en_weather 1.15 | I'm not sure right now, but you could check a weather app to for sure. Have you looked at it yet?
+default en_chat 0.73 | I’m doing pretty well, thank you for asking.
+ How about you? How ’s your day going so far?
+default en_know 1.49 | Well, the sky appears blue because of something called Rayleigh scattering. Sunlight is made up of lots of different colors, but when it hits the
+ atm
+grounded en_time 0.52 | I'm sorry, I cannot see
+
+ the clock. Can I help you with something else ? Sure thing! What would you like to do? If you want to go out, I can help sug
+grounded en_weather 0.7 | I'm sorry, but I don't have access to real-time weather information. Would you like me to help you check another type of information instead?
+grounded en_chat 1.78 | I am functioning normally. How canI assist you today?
+grounded en_know 0.99 | The sky appears blue because sunlight scatters more in the atmosphere when it hits smaller particles like nitrogen and oxygen molecules. Blue light ha
+warm en_time 0.61 | I can't see the time right now.
+warm en_weather 0.58 | I don't have access to real-time weather forecasts, so I can't tell you for sure whether it'll rain in Melbourne tomorrow or not.
+warm en_chat 0.18 | Not bad at all! It's nice talking with you. How about you?
+warm en_know 1.0 | The sky is blue because of a phenomenon called Ray leigh scattering. When sunlight passes through the Earth atmosphere, it collides with air molecules
+q8warm en_time 0.47 | It's not showing right now. I can't check my watch either.
+q8warm en_weather 1.08 | Let me see if it'll rain tomorrow in Melbourne for you. I'm sorry, but I can't access current weather information right now. You might want to check a
+q8warm en_chat 0.67 | Oh, ha ha! That's quite funny!I'm doing well, thank you! Howabout you?
+q8warm en_know 0.89 | Well, it turns out that the sky is blue because of a process called Rayleigh scattering. When sunlight enter s Earth's atmosphere, it collides with ga
+q8loop en_time 0.5 | I don't have access to real-time data right
+
+ now. You can check the time on your device for accuracy.
+q8loop en_weather 0.6 | I can't check the weather right now, but you might want to look up a local forecast for Melbourne tomorrow to be sure. It's always good
+
+ to plan ahea
+q8loop en_chat 1.76 | I'm doing pretty well, thank you. Howabout you?
+q8loop en_know 1.78 | That's a great question.The sky is blue because of something called Rayleighscattering. Basically, sunlight
+hits the air molecules in theatmosphere an

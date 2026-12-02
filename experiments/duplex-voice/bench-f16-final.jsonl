@@ -1,0 +1,5 @@
+{"run": 1, "init_s": 80.53, "first_text_s": null, "first_audio_s": 0.361, "spoke_during_s": 0.361, "audio_s": 1.96, "text": "I can't see that right now."}
+{"run": 2, "init_s": 0.15, "first_text_s": 0.265, "first_audio_s": 0.313, "spoke_during_s": 0.313, "audio_s": 4.76, "text": "Can't see the inventory code right now, butSorry, I can't see the inventory code rightnow. Can you check it for me?"}
+{"run": 3, "init_s": 0.15, "first_text_s": null, "first_audio_s": 0.308, "spoke_during_s": 0.308, "audio_s": 2.24, "text": "I can't see that right now."}
+{"run": 4, "init_s": 0.15, "first_text_s": 0.313, "first_audio_s": 0.433, "spoke_during_s": 0.433, "audio_s": 6.28, "text": "I can't see that right now. I don't have the inventory code in front of me right now, so I'm not sure what it is. Can you check for me?"}
+{"summary": true, "runs_ok": 4, "runs": 4, "median_first_audio_s": 0.337, "median_init_s": 0.15, "median_audio_s": 3.5}

@@ -1,0 +1,4 @@
+{"run": 1, "init_s": 43.78, "first_text_s": null, "first_audio_s": 0.242, "spoke_during_s": -1.749, "audio_s": 5.36, "text": " Inventory? I don'tumber. No, there' t one on this screen right now. So number?"}
+{"run": 2, "init_s": 0.14, "first_text_s": 0.125, "first_audio_s": 0.158, "spoke_during_s": 0.158, "audio_s": 7.04, "text": "I can't see that right now. I can't see that right now. I can't see that right now."}
+{"run": 3, "init_s": 0.14, "first_text_s": null, "first_audio_s": 0.063, "spoke_during_s": 0.063, "audio_s": 2.16, "text": "I can't see that right now."}
+{"summary": true, "runs_ok": 3, "runs": 3, "median_first_audio_s": 0.158, "median_init_s": 0.14, "median_audio_s": 5.36}

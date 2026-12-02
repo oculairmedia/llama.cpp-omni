@@ -1,0 +1,5 @@
+{"run": 1, "init_s": 42.71, "first_text_s": null, "first_audio_s": 0.134, "spoke_during_s": 0.134, "audio_s": 1.96, "text": "\n\n\n\n\n\n\n\n\n\n\n\nI can't see that right now."}
+{"run": 2, "init_s": 0.14, "first_text_s": 0.028, "first_audio_s": 0.272, "spoke_during_s": -0.085, "audio_s": 2.32, "text": "\n\n\n\n\n\n\n\n\n\n\nSorry, I can't check the inventory coderight now."}
+{"run": 3, "init_s": 0.14, "first_text_s": 0.004, "first_audio_s": 0.2, "spoke_during_s": -0.289, "audio_s": 9.32, "text": "\n\nInventory code.I don'thave access to that right\n\nnow. Maybe youcan check your records?Howcan I help you further?"}
+{"run": 4, "init_s": 0.14, "first_text_s": 0.084, "first_audio_s": 0.292, "spoke_during_s": 0.292, "audio_s": 11.44, "text": " Okay, let me see. The code is INV 2023-Q 4-S-007. That' s the inventory code you're asking for."}
+{"summary": true, "runs_ok": 4, "runs": 4, "median_first_audio_s": 0.236, "median_init_s": 0.14, "median_audio_s": 5.82}

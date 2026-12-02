@@ -10131,6 +10131,10 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                     p = response.find(t);
                 }
             }
+            // Q8 emits runs of newlines while deciding to speak; they are not speech. Drop a
+            // whitespace-only chunk entirely and trim leading newlines from the rest.
+            const size_t first = response.find_first_not_of("\n\r");
+            response = (first == std::string::npos) ? std::string() : response.substr(first);
         }
 
         // 推送到 text_queue（SSE）

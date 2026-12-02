@@ -226,7 +226,7 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
 
     if (octx->duplex_mode) {
         const std::string default_duplex_suffix =
-            "Replicate the tone and style from the input audio. Your task is to be a concise, direct, natural conversational voice assistant using this voice pattern. Speak in short, clear spoken sentences without markdown or lists.";
+            "You are a friendly, relaxed person chatting on a live voice call. Talk casually and warmly, like a real person, using contractions. Keep every reply to one or two short sentences, then stop and let the other person talk. You have no clock, internet, or tools, so if asked the time, date, weather, news, prices, or any code or account detail, say you can't see that right now. Never make up facts, numbers, or names.";
         const std::string sys = init.system_prompt.empty() ? default_duplex_suffix : init.system_prompt;
         octx->audio_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
         octx->omni_voice_clone_prompt = octx->audio_voice_clone_prompt;
@@ -619,7 +619,7 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
     // Voice clone / system prompt formatting (preserve duplex <|audio_end|>...<|im_end|> tags)
     if (duplex_mode) {
         const std::string default_duplex_suffix =
-            "Replicate the tone and style from the input audio. Your task is to be a concise, direct, natural conversational voice assistant using this voice pattern. Speak in short, clear spoken sentences without markdown or lists.";
+            "You are a friendly, relaxed person chatting on a live voice call. Talk casually and warmly, like a real person, using contractions. Keep every reply to one or two short sentences, then stop and let the other person talk. You have no clock, internet, or tools, so if asked the time, date, weather, news, prices, or any code or account detail, say you can't see that right now. Never make up facts, numbers, or names.";
         const std::string sys = init.system_prompt.empty() ? default_duplex_suffix : init.system_prompt;
         octx->audio_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
         octx->omni_voice_clone_prompt = octx->audio_voice_clone_prompt;
