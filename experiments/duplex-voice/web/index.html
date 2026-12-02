@@ -35,7 +35,7 @@
 </head>
 <body>
 <h1>MiniCPM-o 4.5 C++ CUDA Full-Duplex (F16 + Silero VAD)</h1>
-<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: english-ref-1</small></p>
+<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: hotword-1</small></p>
 <div class="row">
   <button id="start">Start Mic</button>
   <button id="stop" class="stop" disabled>Stop</button>
@@ -113,6 +113,28 @@
 <div class="row">
   <label title="Transcribe your turns and hand real work (time, weather, lookups) to a background agent; its answer is fed back into the voice"><input type="checkbox" id="handoff" checked> Agent handoff</label>
 </div>
+<div class="row" id="wake-row" title="Wake word runs locally in the browser; nothing is sent to the server until it fires. All settings apply live.">
+  <label><input type="checkbox" id="wake-on"> Hotword</label>
+  <label>Phrase:
+    <select id="wake-model">
+      <option value="hey_jarvis_v0.1.onnx" selected>hey jarvis</option>
+      <option value="hey_mycroft_v0.1.onnx">hey mycroft</option>
+      <option value="alexa_v0.1.onnx">alexa</option>
+    </select>
+  </label>
+  <label title="Score needed to fire (0-1). Higher = fewer false triggers, may miss soft speech.">Sensitivity:
+    <input type="range" id="wake-threshold" min="0.2" max="0.95" step="0.05" value="0.5" style="width:90px">
+    <span id="wake-threshold-v">0.50</span>
+  </label>
+  <label title="Consecutive 80 ms frames above the threshold before it fires">Frames:
+    <input type="number" id="wake-frames" min="1" max="6" value="1" style="width:44px">
+  </label>
+  <label title="Seconds of silence (no speech from you, nothing playing) before it goes back to sleep">Sleep after:
+    <input type="number" id="wake-idle" min="5" max="300" value="20" style="width:52px">s
+  </label>
+  <label><input type="checkbox" id="wake-chime" checked> Chime</label>
+  <span class="meta2" id="wake-score">score —</span>
+</div>
 <div id="agent"><span class="meta2">Agent activity appears here: what it heard, what it handed off, and the answer.</span></div>
 <div id="log"></div>
 
@@ -120,6 +142,7 @@
 <script type="module">
 import { AudioPlayer } from '/upstream/audio-player.js';
 import { resampleAudio } from '/upstream/duplex-utils.js';
+import { WakeWord } from '/static/wakeword.js';
 
 // --- Silero VAD (runs on the 16 kHz send frames, carries state across
 // frames; falls back to the RMS-only gate if the session cannot load). ---
@@ -264,8 +287,80 @@ function appendText(text) {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
+// ---- Hotword: gate the mic stream until the wake word fires ----
+const wakeOn = document.getElementById('wake-on');
+const wakeModelSel = document.getElementById('wake-model');
+const wakeThr = document.getElementById('wake-threshold');
+const wakeThrV = document.getElementById('wake-threshold-v');
+const wakeFrames = document.getElementById('wake-frames');
+const wakeIdle = document.getElementById('wake-idle');
+const wakeChime = document.getElementById('wake-chime');
+const wakeScoreEl = document.getElementById('wake-score');
+// Live tuning object: the detector reads it on every frame, so changes apply immediately.
+const wakeTuning = { threshold: 0.5, framesAbove: 1, cooldownMs: 2000 };
+let wakeDetector = null, awake = false, lastActivity = 0, wakeScoreTimer = 0;
+const syncWakeTuning = () => {
+  wakeTuning.threshold = parseFloat(wakeThr.value);
+  wakeTuning.framesAbove = Math.max(1, parseInt(wakeFrames.value, 10) || 1);
+  wakeThrV.textContent = wakeTuning.threshold.toFixed(2);
+};
+[wakeThr, wakeFrames].forEach(el => el.addEventListener('input', syncWakeTuning));
+syncWakeTuning();
+wakeModelSel.onchange = async () => {
+  if (wakeDetector) { await wakeDetector.setModel(wakeModelSel.value); setAsleep('Phrase changed'); }
+};
+wakeOn.onchange = () => {
+  if (!ready) return;
+  if (wakeOn.checked) { ensureWakeDetector().then(() => setAsleep('Hotword on')); }
+  else setAwake('Hotword off');
+};
+function chime(up) {
+  if (!wakeChime.checked) return;
+  try {
+    const ctx = player.ctx || new AudioContext();
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.frequency.value = up ? 880 : 520;
+    o.frequency.linearRampToValueAtTime(up ? 1320 : 360, ctx.currentTime + 0.12);
+    g.gain.setValueAtTime(0.0001, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.15, ctx.currentTime + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.18);
+    o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.2);
+  } catch {}
+}
+function setAwake(why) {
+  const wasAwake = awake;
+  awake = true; lastActivity = performance.now();
+  if (!wasAwake && wakeOn.checked) chime(true);
+  setBadge('LISTENING', 'listen');
+  statusEl.textContent = `Awake (${why}). Speak anytime.`;
+}
+function setAsleep(why) {
+  const wasAwake = awake;
+  awake = false;
+  if (wasAwake) chime(false);
+  if (wakeDetector) wakeDetector.reset();
+  setBadge('ASLEEP');
+  statusEl.textContent = `Asleep (${why}). Say "${wakeModelSel.selectedOptions[0].textContent}" to start.`;
+}
+async function ensureWakeDetector() {
+  if (wakeDetector) return wakeDetector;
+  ort.env.wasm.wasmPaths = '/static/';
+  ort.env.wasm.numThreads = 1;
+  wakeDetector = new WakeWord({
+    base: '/static/wakeword/', model: wakeModelSel.value, ort, tuning: wakeTuning,
+    onScore: s => {
+      const now = performance.now();
+      if (now - wakeScoreTimer > 150) { wakeScoreTimer = now; wakeScoreEl.textContent = `score ${s.toFixed(2)}`; }
+    },
+    onDetect: ({ score }) => { if (!awake) setAwake(`heard wake word, ${score.toFixed(2)}`); },
+  });
+  await wakeDetector.load();
+  return wakeDetector;
+}
+
 function stop(reason) {
   ready = false;
+  awake = false;
   if (ws) { ws.onclose = ws.onmessage = ws.onopen = ws.onerror = null; try { ws.close(); } catch {} ws = null; }
   if (procNode) { try { procNode.disconnect(); } catch {} procNode = null; }
   if (mic) { mic.getTracks().forEach(t => t.stop()); mic = null; }
@@ -346,6 +441,11 @@ startBtn.onclick = async () => {
         startBtn.classList.add('live');
         setBadge('LISTENING', 'listen');
         statusEl.textContent = `Live (scale=${listenScale}, input=${inputCtx.sampleRate}Hz). Speak anytime.`;
+        if (wakeOn.checked) {
+          ensureWakeDetector().then(() => setAsleep('waiting for wake word'))
+            .catch(err => { console.warn('wake word unavailable', err); awake = true;
+                            statusEl.textContent = 'Wake word failed to load; mic is always on.'; });
+        } else { awake = true; }
       } else if (e.type && e.type.startsWith('handoff.')) {
         addAgentEvent(e);
       } else if (e.type === 'input.text.ack') {
@@ -407,6 +507,29 @@ startBtn.onclick = async () => {
     const deliverFrame = async exact16k => {
       let fs = 0; for (let i = 0; i < exact16k.length; i++) fs += exact16k[i] * exact16k[i];
       const frameRms = Math.sqrt(fs / exact16k.length);
+      if (wakeOn.checked && wakeDetector) {
+        if (!awake) {
+          // Asleep: score locally only. Keep the server fed with near-silence so the duplex
+          // session stays in sync, but none of the user's audio leaves the browser.
+          await wakeDetector.feed(exact16k);
+          if (!awake) {
+            const quiet = new Float32Array(exact16k.length);
+            for (let i = 0; i < quiet.length; i++) quiet[i] = (Math.random() - 0.5) * 2e-4;
+            if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512000) {
+              const b = new Uint8Array(quiet.buffer);
+              ws.send(JSON.stringify({ type: 'input.append', input: { audio_base64: bytesToBase64(b) } }));
+            }
+            return;
+          }
+        } else {
+          // Awake: sleep again after the configured stretch with no user speech and nothing playing.
+          const playingNow = (player.ctx && player.nextTime > player.ctx.currentTime) || performance.now() < playingUntil;
+          if (frameRms > 0.01 || playingNow) lastActivity = performance.now();
+          else if (performance.now() - lastActivity > (parseFloat(wakeIdle.value) || 20) * 1000) {
+            setAsleep('quiet for a while');
+          }
+        }
+      }
       const gate = parseFloat(document.getElementById('echo-gate').value);
       const halfDuplex = document.getElementById('half-duplex').checked;
       const playerRemainingMs = (player.ctx && player.nextTime > player.ctx.currentTime)
