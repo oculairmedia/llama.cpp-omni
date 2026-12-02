@@ -376,8 +376,10 @@ startBtn.onclick = async () => {
       } else if (prob !== null) {
         // Silero VAD decides speech presence; during assistant playback require
         // both strong speech probability and clear margin above speaker bleed.
-        send = playing ? (prob > 0.75 && frameRms > gateLevel)
-                       : (prob > 0.35);
+        // Gate only while the assistant is playing (echo risk). When it is silent, pass the
+        // mic through: a VAD misfire must never mute the user, or the model hears nothing
+        // and keeps listening forever.
+        send = playing ? (prob > 0.75 && frameRms > gateLevel) : true;
       } else {
         // VAD unavailable: RMS-only fallback.
         send = !playing || frameRms > gateLevel;
