@@ -425,6 +425,12 @@ struct omni_context {
     // Python: self.all_generated_tokens 是类成员变量，跨 chunk 持续累积
     // 用于：1. RAS 重复检测（需要完整历史）2. 正确判断 audio_bos（只有第一个 token 才是）
     std::vector<llama_token> tts_all_generated_tokens;
+    // 本轮对话已送入 TTS 条件的文本 token 总数。轮次结束时若音频 token
+    // 明显落后于该值对应的话速，说明仍有已条件化但未朗读的文本（owed text）。
+    int tts_text_conditioned_total = 0;
+    // 上一次 TTS 调用是否为轮末 flush（is_end_of_turn）。duplex 模式下 chunk_idx
+    // 跨轮次递增，用它做新轮次信号重置 per-turn 统计。
+    bool tts_prev_call_was_eot = false;
     
     // 🔧 [与 Python 对齐] TTS audio token buffer（跨 text chunk 累积）
     // Python: self._token_buffer 是类成员变量，用于累积 audio token
@@ -438,6 +444,9 @@ struct omni_context {
     std::unique_ptr<omni::flow::Token2WavSession> token2wav_session;
     bool token2wav_initialized = false;
     std::string token2wav_model_dir;  // Directory containing token2wav GGUF models
+    int token2wav_timesteps = 5;
+    float token2wav_temperature = 1.0f;
+    std::string token2wav_active_voice;
     
     // 🔧 [Python Token2Wav] 使用 Python stepaudio2 库实现的 Token2Wav
     // 设置为 true 时使用 Python 实现（精度更高），false 时使用 C++ 实现
@@ -612,6 +621,14 @@ bool omni_duplex_drain_tts_audio(struct omni_context * ctx_omni,
 bool stop_speek(struct omni_context * ctx_omni);
 
 bool clean_kvcache(struct omni_context * ctx_omni);
+
+// Switch C++ Token2Wav voice stream cache in place from a pre-exported prompt_cache.gguf
+// or a PromptBundle directory without reloading encoder/flow/vocoder weights.
+bool omni_switch_token2wav_voice(struct omni_context * ctx_omni,
+                                 const std::string & cache_gguf_path,
+                                 const std::string & bundle_dir,
+                                 int n_timesteps = 8,
+                                 float temperature = 0.72f);
 
 // TTS 推理函数声明（用于 test_tts_inference.cpp）
 bool load_tts_weights_from_gguf(struct omni_context * ctx_omni, const char * tts_model_path);

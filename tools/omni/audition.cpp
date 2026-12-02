@@ -203,6 +203,8 @@ struct whisper_kv_cache {
     int n_layer = 0;   // number of layers
     int size = 0;      // fixed cache size (n_audio_ctx, e.g., 1500)
     int iter = 0;      // current iteration count for streaming
+    int cached_tokens = 0; // Actual history length; frames need not be the same size.
+    std::vector<audition_audio_f32> recent_frames;
 };
 
 struct audition_ctx {
@@ -391,15 +393,16 @@ struct audition_graph {
             // sequence length after conv
             const int n_tokens = cur->ne[0];
             
-            // calculate iter loop
             auto & kv_cache = ctx->whisper_kv_cache;
-            const int n_audio_ctx = hparams.n_ctx;  // 1500
-            const int n_iter = n_audio_ctx / n_tokens;  // 1500 / 50 = 30
-
-            const int effective_iter = kv_cache.buffer != nullptr ? kv_cache.iter : 0;
+            const int capacity = kv_cache.buffer ? std::min(hparams.n_ctx, kv_cache.size) : hparams.n_ctx;
+            if (n_tokens > capacity) {
+                throw std::runtime_error("Whisper input exceeds encoder context");
+            }
+            if (kv_cache.cached_tokens > capacity - n_tokens) {
+                LOG_WRN("%s: Position encoding buffer exhausted, resetting KV cache\n", __func__);
+                audition_whisper_clear_kv_cache(ctx);
+            }
             
-            // LOG_INF("%s: Position encoding - n_tokens=%d, n_audio_ctx=%d, n_iter=%d, effective_iter=%d\n",
-            //         __func__, n_tokens, n_audio_ctx, n_iter, effective_iter);
             
             // create position encoding view (with offset, whisper_encoder.cpp:1032-1035)
             const size_t e_pe_stride = model.whisper_e_pe->ne[0] * ggml_element_size(model.whisper_e_pe);
@@ -409,21 +412,12 @@ struct audition_graph {
             // Calculate position encoding offset with bounds checking
             // If effective_iter exceeds the buffer capacity, use modulo to wrap around
             // or reset KV cache if it's too large
-            size_t e_pe_offset;
-            if (effective_iter >= n_iter) {
-                // Position encoding buffer is exhausted, reset KV cache
-                LOG_WRN("%s: Position encoding buffer exhausted (effective_iter=%d >= n_iter=%d), resetting KV cache\n",
-                        __func__, effective_iter, n_iter);
-                audition_whisper_clear_kv_cache(ctx);
-                e_pe_offset = 0;  // Use offset 0 after reset
-            } else {
-                e_pe_offset = model.whisper_e_pe->ne[0] * ggml_element_size(model.whisper_e_pe) * n_tokens * effective_iter;
-            }
+            const size_t e_pe_offset = e_pe_stride * kv_cache.cached_tokens;
             
             // Final bounds check for position encoding view
             if (e_pe_offset + e_pe_view_bytes > e_pe_total_bytes) {
-                LOG_ERR("%s: FATAL - Position encoding view would overflow! offset=%zu, view_size=%zu, total_size=%zu, effective_iter=%d\n",
-                        __func__, e_pe_offset, e_pe_view_bytes, e_pe_total_bytes, effective_iter);
+                LOG_ERR("%s: Position encoding view would overflow: offset=%zu, view_size=%zu, total_size=%zu\n",
+                        __func__, e_pe_offset, e_pe_view_bytes, e_pe_total_bytes);
                 throw std::runtime_error("Position encoding buffer overflow - view exceeds bounds");
             }
             
@@ -479,7 +473,7 @@ struct audition_graph {
                 if (kv_cache.buffer != nullptr) {
                     // Calculate bounds checking
                     const int tokens_to_write = n_tokens;
-                    const int current_total_tokens = kv_cache.iter * n_tokens;
+                    const int current_total_tokens = kv_cache.cached_tokens;
                     const int new_total_tokens = current_total_tokens + tokens_to_write;
                     const int max_tokens = kv_cache.size; // n_audio_ctx (1500)
                     
@@ -502,7 +496,7 @@ struct audition_graph {
                         throw std::runtime_error("KV cache buffer overflow - not enough space");
                     }
                     
-                    const size_t k_offset_bytes = ggml_row_size(kv_cache.k_l[il]->type, n_state) * (kv_cache.iter * n_tokens);
+                    const size_t k_offset_bytes = ggml_row_size(kv_cache.k_l[il]->type, n_state) * current_total_tokens;
                     const size_t k_total_bytes = ggml_row_size(kv_cache.k_l[il]->type, n_state) * tokens_to_write;
                     const size_t k_cache_total_bytes = ggml_nbytes(kv_cache.k_l[il]);
                     
@@ -531,7 +525,7 @@ struct audition_graph {
                     if (!v_trans) {
                         throw std::runtime_error("non-transposed V cache not supported");
                     } else {
-                        const size_t v_offset_bytes = kv_cache.iter * n_tokens * ggml_element_size(kv_cache.v_l[il]);
+                        const size_t v_offset_bytes = current_total_tokens * ggml_element_size(kv_cache.v_l[il]);
                         const size_t v_row_size = kv_cache.size * ggml_element_size(kv_cache.v_l[il]);
                         const size_t v_cache_total_bytes = ggml_nbytes(kv_cache.v_l[il]);
                         
@@ -563,8 +557,7 @@ struct audition_graph {
                 
                 if (kv_cache.buffer != nullptr) {
                     // KV cache initialized, create views for all history
-                    // iter not increased yet, so total_tokens = n_tokens * (iter + 1)
-                    const int total_tokens = n_tokens * (kv_cache.iter + 1);
+                    const int total_tokens = kv_cache.cached_tokens + n_tokens;
                     const int max_tokens = kv_cache.size;
                     
                     // LOG_INF("%s: Layer %d - KV cache read: iter=%d, n_tokens=%d, total_tokens=%d, max_tokens=%d\n",
@@ -1422,6 +1415,24 @@ bool audition_audio_batch_encode(audition_ctx * ctx, const int n_threads, const 
             audition_whisper_clear_kv_cache(ctx);
         }
     }
+
+    auto & cache = ctx->whisper_kv_cache;
+    const int frame_tokens = (audios.entries[0]->nx + 1) / 2;
+    if (audios.is_audio && ctx->whisper_streaming_mode && cache.buffer &&
+        frame_tokens <= cache.size && cache.cached_tokens > cache.size - frame_tokens) {
+        auto previous = std::move(cache.recent_frames);
+        audition_whisper_clear_kv_cache(ctx);
+        // Re-encode recent context at fresh learned positions; do not emit it twice.
+        LOG_INF("%s: rolling encoder context refresh (%zu retained frames)\n", __func__, previous.size());
+        for (auto & frame : previous) {
+            if ((frame.nx + 1) / 2 > cache.size - cache.cached_tokens - frame_tokens) break;
+            std::vector<float> scratch((audition_n_output_tokens(ctx, &frame) + 1) * audition_n_mmproj_embd(ctx));
+            if (!audition_audio_encode(ctx, n_threads, &frame, scratch.data())) {
+                audition_whisper_clear_kv_cache(ctx);
+                break;
+            }
+        }
+    }
     
     ggml_backend_sched_reset(ctx->sched.get());
     ggml_cgraph * gf = audition_audio_build_graph(ctx, audios);
@@ -1518,9 +1529,9 @@ bool audition_audio_batch_encode(audition_ctx * ctx, const int n_threads, const 
         // After conv2 stride=2: 100/2 = 50 tokens
         // Note: pooling happens later in projector, so n_tokens here is before pooling
         const int input_frames = audios.entries[0]->nx;
-        const int n_tokens = input_frames / 2; // After conv2 with stride=2
+        const int n_tokens = (input_frames + 1) / 2; // After conv2 with stride=2
         
-        const int current_total_tokens = ctx->whisper_kv_cache.iter * n_tokens;
+        const int current_total_tokens = ctx->whisper_kv_cache.cached_tokens;
         const int new_total_tokens = current_total_tokens + n_tokens;
         const int max_tokens = ctx->whisper_kv_cache.size;
         
@@ -1536,6 +1547,7 @@ bool audition_audio_batch_encode(audition_ctx * ctx, const int n_threads, const 
             ctx->whisper_kv_cache.iter = 0;
         } else {
             ctx->whisper_kv_cache.iter++;
+            ctx->whisper_kv_cache.cached_tokens = new_total_tokens;
             LOG_INF("%s: KV cache iter incremented to %d (total_tokens=%d, max_tokens=%d)\n", 
                     __func__, ctx->whisper_kv_cache.iter, new_total_tokens, max_tokens);
         }
@@ -1582,6 +1594,16 @@ bool audition_audio_batch_encode(audition_ctx * ctx, const int n_threads, const 
     
     LOG_INF("%s: Final output: %d tokens x %d dims\n", __func__, n_tokens_out, n_embd);
 
+    if (audios.is_audio && ctx->whisper_streaming_mode && cache.buffer && audios.entries[0]->nx <= 100) {
+        cache.recent_frames.push_back(*audios.entries[0]);
+        int retained = 0;
+        for (const auto & frame : cache.recent_frames) retained += frame.nx;
+        while (retained > 100) {
+            retained -= cache.recent_frames.front().nx;
+            cache.recent_frames.erase(cache.recent_frames.begin());
+        }
+    }
+
     return true;
 }
 
@@ -1605,6 +1627,7 @@ void audition_whisper_init_kv_cache(struct audition_ctx * ctx, int n_state, int 
     kv_cache.n_layer = n_layer;
     kv_cache.size = n_audio_ctx;
     kv_cache.iter = 0;
+    kv_cache.cached_tokens = 0;
     
     // Create ggml context for KV cache tensors
     struct ggml_init_params params = {
@@ -1673,6 +1696,7 @@ void audition_whisper_free_kv_cache(struct audition_ctx * ctx) {
     kv_cache.n_layer = 0;
     kv_cache.size = 0;
     kv_cache.iter = 0;
+    kv_cache.cached_tokens = 0;
     
     LOG_INF("%s: KV cache freed\n", __func__);
 }
@@ -1685,6 +1709,8 @@ void audition_whisper_clear_kv_cache(struct audition_ctx * ctx) {
     }
     
     kv_cache.iter = 0;
+    kv_cache.cached_tokens = 0;
+    kv_cache.recent_frames.clear();
     
     LOG_INF("%s: KV cache cleared\n", __func__);
 }

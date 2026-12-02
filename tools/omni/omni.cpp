@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include "codec-drain.h"
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -3197,6 +3198,7 @@ llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context *
     
     // Get temperature from params if specified (for argmax mode)
     bool use_argmax = (params->sampling.temp <= 0.0f);
+    if (ctx_omni->duplex_mode && force_no_eos) audio_logits[num_audio_tokens - 1] = -std::numeric_limits<float>::infinity();
     
     int selected_relative_idx;
     if (use_argmax) {
@@ -4402,12 +4404,14 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 
             init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_gguf(
                     encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
-                    vocoder_gguf, device_token2mel, device_vocoder, 5, 1.0f, coreml_model_path);
+                    vocoder_gguf, device_token2mel, device_vocoder,
+                    ctx_omni->token2wav_timesteps, ctx_omni->token2wav_temperature, coreml_model_path);
             if (!init_ok && use_prompt_bundle) {
                 print_with_timestamp("Token2Wav: prompt_cache failed, fallback to prompt_bundle from %s\n", prompt_bundle_dir.c_str());
                 init_ok = ctx_omni->token2wav_session->init_from_prompt_bundle(
                         encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_bundle_dir,
-                        vocoder_gguf, device_token2mel, device_vocoder, 5, 1.0f);
+                        vocoder_gguf, device_token2mel, device_vocoder,
+                        ctx_omni->token2wav_timesteps, ctx_omni->token2wav_temperature);
             }
             // Fallback to CPU
             if (!init_ok) {
@@ -4416,7 +4420,8 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 ctx_omni->token2wav_session = std::make_unique<omni::flow::Token2WavSession>();
                 init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_gguf(
                         encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
-                        vocoder_gguf, "cpu", "cpu", 5, 1.0f);
+                        vocoder_gguf, "cpu", "cpu",
+                        ctx_omni->token2wav_timesteps, ctx_omni->token2wav_temperature);
             }
             
             if (init_ok) {
@@ -4851,6 +4856,46 @@ void omni_free(struct omni_context * ctx_omni) {
     // NOTE: do NOT call llama_backend_free() here — the backend/model is shared
     // and owned by the server; freeing it would break the still-running process.
     delete ctx_omni;
+}
+
+bool omni_switch_token2wav_voice(struct omni_context * ctx_omni,
+                                 const std::string & cache_gguf_path,
+                                 const std::string & bundle_dir,
+                                 int n_timesteps,
+                                 float temperature) {
+    if (!ctx_omni || !ctx_omni->token2wav_initialized || !ctx_omni->token2wav_session) {
+        LOG_ERR("omni_switch_token2wav_voice: token2wav session is not initialized\n");
+        return false;
+    }
+    ctx_omni->token2wav_timesteps = n_timesteps;
+    ctx_omni->token2wav_temperature = temperature;
+    bool ok = false;
+    if (!cache_gguf_path.empty()) {
+        std::ifstream f(cache_gguf_path);
+        if (f.good()) {
+            ok = ctx_omni->token2wav_session->t2w.start_stream_with_prompt_cache_gguf(
+                cache_gguf_path, n_timesteps, temperature);
+            if (ok) {
+                LOG_INF("Token2Wav: switched voice via prompt_cache=%s (steps=%d, temp=%.2f)\n",
+                        cache_gguf_path.c_str(), n_timesteps, temperature);
+            }
+        }
+    }
+    if (!ok && !bundle_dir.empty()) {
+        omni::flow::Token2Mel::PromptBundle pb;
+        if (omni::flow::Token2Mel::load_prompt_bundle_dir(bundle_dir, pb)) {
+            ok = ctx_omni->token2wav_session->t2w.start_stream_with_prompt(pb, n_timesteps, temperature);
+            if (ok) {
+                LOG_INF("Token2Wav: switched voice via prompt_bundle=%s (steps=%d, temp=%.2f)\n",
+                        bundle_dir.c_str(), n_timesteps, temperature);
+            }
+        }
+    }
+    if (ok) {
+        ctx_omni->token2wav_buffer = {4218, 4218, 4218};
+        ctx_omni->token2wav_wav_idx = 0;
+    }
+    return ok;
 }
 
 // ==================== 语言设置函数 ====================
@@ -5687,10 +5732,22 @@ static bool generate_audio_tokens_local(
     // 🔧 [单双工适配] max_audio_tokens:
     // - 双工模式: 26 (与 Python 对齐，max_token_per_chunk = 25 + 1)
     // - 单工模式: 500 (允许更长的生成，靠 EOS 结束)
-    const int max_audio_tokens = ctx_omni->duplex_mode ? 26 : 500;
-    print_with_timestamp("TTS Local: mode=%s, max_audio_tokens=%d\n", 
+    // Intermediate units stay real-time paced. The final unit must also
+    // speak any text left over from preceding units before the cache resets.
+    const int max_audio_tokens = ctx_omni->duplex_mode && !is_end_of_turn ? 26 : 500;
+    print_with_timestamp("TTS Local: mode=%s, max_audio_tokens=%d\n",
                          ctx_omni->duplex_mode ? "duplex" : "simplex", max_audio_tokens);
-    
+    // 统计本轮已条件化的文本 token 总量，供轮次结束时的欠账判断使用。
+    // 轮次边界：duplex 模式下 chunk_idx 跨轮次持续递增（只在本会话首个 TTS 调用
+    // 为 0），因此不能作为重置依据。改用“上一次调用是轮末 flush”作为新轮次信号。
+    if (ctx_omni->tts_prev_call_was_eot) {
+        ctx_omni->tts_all_generated_tokens.clear();
+        ctx_omni->tts_text_conditioned_total = 0;
+        print_with_timestamp("TTS Local: new turn - cleared tts_all_generated_tokens and conditioned_total\n");
+    }
+    ctx_omni->tts_prev_call_was_eot = is_end_of_turn;
+    ctx_omni->tts_text_conditioned_total += n_tokens;
+
     // Verify TTS model is loaded
     if (!ctx_omni->ctx_tts_llama || !ctx_omni->model_tts) {
         LOG_ERR("TTS Local: TTS model not loaded\n");
@@ -5719,6 +5776,7 @@ static bool generate_audio_tokens_local(
     
     // 🔧 [与 Python 对齐] 如果是轮次结束，先添加 text_eos_embed
     // Python: if text_finished: condition = torch.cat([condition, self.text_eos_embed], dim=1)
+    // 参考实现的 duplex 流式路径同样会在 text_finished 时拼接 text_eos（generate_with_buffer）。
     const int text_eos_token_id = 151692;  // TTS 的 text_eos_token_id
     if (is_end_of_turn) {
         std::vector<float> text_eos_embed(tts_n_embd, 0.0f);
@@ -5766,6 +5824,7 @@ static bool generate_audio_tokens_local(
         }
         ctx_omni->tts_n_past_accumulated = 0;  // 重置累计 n_past
         ctx_omni->tts_all_generated_tokens.clear();
+        ctx_omni->tts_text_conditioned_total = 0;
         if (!ctx_omni->duplex_mode) {
             ctx_omni->tts_token_buffer.clear();  // 🔧 [与 Python 对齐] 新轮对话清空 buffer（仅单工模式）
         }
@@ -5824,8 +5883,11 @@ static bool generate_audio_tokens_local(
     // 🚀 流水线优化：Token2Wav需要28个tokens (25+3 lookahead)才能输出音频
     // 首批28个tokens后推送，后续每25个tokens推送一次
     const int STREAM_CHUNK_SIZE = 25;
-    const int FIRST_CHUNK_SIZE = 28;  // 首批推送阈值，减少首响时间
+    const char * fast_audio_setting = std::getenv("OMNI_FAST_FIRST_AUDIO");
+    const bool fast_duplex_audio = ctx_omni->duplex_mode && fast_audio_setting && fast_audio_setting[0] == '1';
+    const int FIRST_CHUNK_SIZE = fast_duplex_audio ? 15 : 28;
     bool first_chunk_pushed = false;
+    int eos_suppressions = 0;
     std::vector<int32_t> stream_buffer;
     
     for (int t = 0; t < max_audio_tokens; ++t) {
@@ -5849,12 +5911,13 @@ static bool generate_audio_tokens_local(
             &ctx_omni->tts_all_generated_tokens,  // 用于判断 is_first_token_overall
             &chunk_generated_tokens,               // 🔧 [差异3修复] 用于 repetition penalty
             t,                                     // token_index_in_chunk
-            force_no_eos,                          // 🔧 [差异1修复] 阻止 EOS
+            force_no_eos || mask_drain_eos(ctx_omni->duplex_mode && is_end_of_turn, t),
             is_end_of_turn                         // 🔧 [与 Python 对齐] EOS 是否加入 KV cache
         );
         
         if (sampled_token_abs == 0) {
             LOG_ERR("TTS Local: sample_tts_token failed at step %d\n", t);
+            LOG_ERR("TTS stop=sampling_error chunk=%d\n", chunk_idx);
             break;
         }
         
@@ -5863,6 +5926,7 @@ static bool generate_audio_tokens_local(
         if (relative_idx < 0 || relative_idx >= num_audio_tokens) {
             LOG_ERR("TTS Local: invalid token ID %d (relative_idx: %d) at step %d\n",
                     sampled_token_abs, relative_idx, t);
+            LOG_ERR("TTS stop=invalid_token chunk=%d\n", chunk_idx);
             break;
         }
         
@@ -5877,7 +5941,22 @@ static bool generate_audio_tokens_local(
         // Python: if next_id.eq(self.eos_token).any(): finished[:] = True; else: 添加到 buffer
         // 如果是 EOS，立即从 buffer 中移除，防止被推送到 T2W
         bool is_eos = (relative_idx == num_audio_tokens - 1);
+        bool suppress_eos = false;
         if (is_eos) {
+            // 轮次结束但欠账未清：话速估算表明仍有已条件化而未朗读的文本时，
+            // 拒绝前两次过早的 EOS，让 talker 把欠的文本说完（SGLang owed-text drain 语义）。
+            const int owed_target = static_cast<int>(6.0f * ctx_omni->tts_text_conditioned_total);
+            if (ctx_omni->duplex_mode && is_end_of_turn && eos_suppressions < 2 &&
+                ctx_omni->tts_text_conditioned_total >= 8 &&
+                (int)ctx_omni->tts_all_generated_tokens.size() < owed_target) {
+                ++eos_suppressions;
+                suppress_eos = true;
+                LOG_INF("TTS owed-text: suppress EOS #%d chunk=%d step=%d, spoken=%zu target=%d\n",
+                        eos_suppressions, chunk_idx, t,
+                        ctx_omni->tts_all_generated_tokens.size(), owed_target);
+            } else {
+                LOG_INF("TTS stop=sampled_eos chunk=%d step=%d\n", chunk_idx, t);
+            }
             output_audio_tokens.pop_back();
             stream_buffer.pop_back();
             chunk_generated_tokens.pop_back();
@@ -5896,7 +5975,9 @@ static bool generate_audio_tokens_local(
         // 🔧 [与 Python 对齐] is_end_of_turn 时不进行流式推送，让所有 tokens 在最后一起发送
         // 这样 T2W 才能一次性 flush 所有 buffer，输出完整音频
         int push_threshold = first_chunk_pushed ? STREAM_CHUNK_SIZE : FIRST_CHUNK_SIZE;
-        if ((int)stream_buffer.size() >= push_threshold && ctx_omni->t2w_thread_info && !is_end_of_turn) {
+        // Drain a long final clause progressively; keep the last window for finalization.
+        if ((int)stream_buffer.size() >= push_threshold && ctx_omni->t2w_thread_info &&
+            (!is_end_of_turn || (ctx_omni->duplex_mode && !is_eos && stream_buffer.size() > 28))) {
             first_chunk_pushed = true;
             T2WOut *t2w_out = new T2WOut();
             t2w_out->audio_tokens.assign(stream_buffer.begin(), stream_buffer.end());
@@ -5915,10 +5996,15 @@ static bool generate_audio_tokens_local(
         if (t < 5 || (t + 1) % 25 == 0) {
         }
         
-        // 如果是 EOS，在完成上述处理后退出循环
-        if (is_eos) {
+        // 如果是 EOS，在完成上述处理后退出循环（欠账抑制时除外）
+        if (is_eos && !suppress_eos) {
             break;
         }
+    }
+    if (ctx_omni->duplex_mode && is_end_of_turn) {
+        LOG_INF("TTS Duplex: final chunk %d generated %zu/%d audio tokens\n",
+                chunk_idx, output_audio_tokens.size(), max_audio_tokens);
+        if (output_audio_tokens.size() == (size_t)max_audio_tokens) LOG_INF("TTS stop=token_limit chunk=%d\n", chunk_idx);
     }
     // 问题：如果只推送 25 tokens，T2W buffer 从 3->28，处理后剩余 3 个 tokens
     //       这 3 个 tokens 是当前 chunk 的最后 3 个，要等到下一个 chunk 才被处理
@@ -6581,12 +6667,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                             merged_embeddings[i] = llm_embeds[i] + projected_hidden[i];
                         }
                         
-                        // Add audio_bos_embed
-                        std::vector<float> audio_bos_embed(tts_n_embd, 0.0f);
-                        if (tts_emb_text(ctx_omni, audio_bos_token_id, audio_bos_embed.data(), tts_n_embd)) {
-                            merged_embeddings.insert(merged_embeddings.end(), audio_bos_embed.begin(), audio_bos_embed.end());
-                            n_tokens_filtered += 1;
-                        }
+                        // generate_audio_tokens_local appends the audio BOS.
                         
                         merged_success = true;
                     }
@@ -6685,6 +6766,17 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             if (should_call_tts) {
                 std::vector<int32_t> audio_tokens_out;
                 bool is_end_of_turn = accumulated_is_end_of_turn;
+                // Opt-in capture of the exact pre-BOS talker input for offline replay.
+                if (std::getenv("OMNI_CAPTURE_TALKER_FIXTURE")) {
+                    const auto path = tts_wav_output_dir + "/condition_" + std::to_string(current_chunk_idx) +
+                        (is_end_of_turn ? "_end.f32" : "_unit.f32");
+                    FILE *file = fopen(path.c_str(), "wb");
+                    if (file) {
+                        const auto written = fwrite(merged_embeddings.data(), sizeof(float), merged_embeddings.size(), file);
+                        if (written != merged_embeddings.size()) LOG_ERR("Incomplete talker fixture: %s\n", path.c_str());
+                        fclose(file);
+                    }
+                }
                 
                 if (merged_embeddings.empty() && is_end_of_turn) {
                     print_with_timestamp("TTS Duplex: is_end_of_turn=true with empty embeddings, calling TTS to flush\n");
@@ -8725,8 +8817,6 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
         }
         
         bool need_flush = false;
-        size_t min_process_threshold = WINDOW_SIZE;
-        
         if (!ctx_omni->duplex_mode) {
             need_flush = is_final || is_chunk_end;
         } else {
@@ -8744,7 +8834,7 @@ void t2w_thread_func_python(struct omni_context * ctx_omni, common_params *param
         }
         
         // Process windows using sliding window
-        while (token_buffer.size() >= min_process_threshold || (need_flush && !token_buffer.empty())) {
+        while (token_buffer.size() >= WINDOW_SIZE || (need_flush && !token_buffer.empty())) {
             size_t process_size = std::min(token_buffer.size(), (size_t)WINDOW_SIZE);
             bool is_last_window = need_flush && (token_buffer.size() <= WINDOW_SIZE);
             
@@ -8926,6 +9016,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
     std::string tts_wav_output_dir = get_wav_output_dir();
     int wav_idx = 0;
     const int sample_rate = omni::flow::Token2Wav::kSampleRate;
+    const char * fast_audio_setting = std::getenv("OMNI_FAST_FIRST_AUDIO");
+    const bool fast_first_audio = fast_audio_setting && fast_audio_setting[0] == '1';
+    bool first_audio_window = true;
     
     while (t2w_thread_running) {
         // 🔧 [P0-打断检测] 检测 break_event 并清空队列
@@ -8940,6 +9033,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             ctx_omni->break_event = false;
             token_buffer = {4218, 4218, 4218};  // 重置 buffer
             wav_idx = 0;  // 重置 wav index
+            first_audio_window = true;
             
             // 🔧 [修复竞态条件] 在 T2W 线程处理完打断后递增 wav_turn_base
             // 原因：确保当前轮次的所有 wav 文件使用旧的编号，然后再切换到新编号
@@ -9062,7 +9156,10 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         
         // 处理逻辑（单工/双工分开）
         bool need_flush = false;
-        size_t min_process_threshold = WINDOW_SIZE;
+        auto window_size = [&]() -> size_t {
+            return ctx_omni->duplex_mode && !need_flush && first_audio_window && fast_first_audio
+                ? 15 : WINDOW_SIZE;
+        };
         
         if (!ctx_omni->duplex_mode) {
             need_flush = is_final || is_chunk_end;
@@ -9074,9 +9171,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
         
         // Process windows using sliding window
         int process_count = 0;
-        while (token_buffer.size() >= min_process_threshold || (need_flush && !token_buffer.empty())) {
+        while (token_buffer.size() >= window_size() || (need_flush && !token_buffer.empty())) {
             // Determine how many tokens to process
-            size_t process_size = std::min(token_buffer.size(), (size_t)WINDOW_SIZE);
+            size_t process_size = std::min(token_buffer.size(), window_size());
             // 🔧 is_last_window: 只有 is_final 才算轮次真正的"最后窗口"（触发 token2wav 终结 + buffer 重置）
             // 双工 chunk_end 不能视为 last_window，否则 token2wav 会被重置、丢失跨 chunk 的状态
             bool is_last_window = is_final && (token_buffer.size() <= WINDOW_SIZE);
@@ -9174,12 +9271,8 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                 if (is_last_window) {
                     // 最后一个 window，清空 buffer
                     slide_amount = token_buffer.size();
-                } else if (token_buffer.size() > CHUNK_SIZE) {
-                    // 正常情况：滑动 CHUNK_SIZE
-                    slide_amount = CHUNK_SIZE;
-                } else if (token_buffer.size() > PRE_LOOKAHEAD) {
-                    // 有 chunk_eos 时，保留 pre_lookahead
-                    slide_amount = token_buffer.size() - PRE_LOOKAHEAD;
+                } else if (process_size > PRE_LOOKAHEAD) {
+                    slide_amount = std::min<size_t>(CHUNK_SIZE, process_size - PRE_LOOKAHEAD);
                 } else {
                     slide_amount = 0;  // 太少了，不滑动
                 }
@@ -9191,6 +9284,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                 }
             }
             process_count++;
+            first_audio_window = !ctx_omni->duplex_mode || is_last_window;
             
             if (is_last_window) {
                 // 🔧 [与 Python 对齐] 只有 is_final（轮次结束）时才重置
@@ -10469,6 +10563,10 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
         // 双工模式：assistant_prompt 不含 <|im_start|>user\n，需要 eval_prefix 补充
         // 非双工模式：assistant_prompt 末尾已含 <|im_start|>user\n，无需重复添加
         if (ctx_omni->duplex_mode) {
+            // Keep the reference embedding in the prompt, not in the live audio cache.
+            if (ctx_omni->ctx_audio) {
+                audition_whisper_clear_kv_cache(ctx_omni->ctx_audio);
+            }
             eval_prefix(ctx_omni, ctx_omni->params);
         }
         

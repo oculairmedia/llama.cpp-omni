@@ -1,0 +1,7 @@
+web/voices/
+web/ort*
+web/*.onnx
+web/*.log
+*.wav
+*.f32
+voices/

@@ -13,6 +13,7 @@
 #include "ws_handler.h"
 #include "session.h"
 #include "protocol.h"
+#include "speech-turn-gate.h"
 #include "omni.h"
 #include "common.h"
 #include "llama.h"
@@ -223,16 +224,35 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
         vision_set_max_slice_nums(octx->ctx_vision, -1);
     }
 
-    if (!init.system_prompt.empty()) {
+    if (octx->duplex_mode) {
+        const std::string default_duplex_suffix =
+            "Replicate the tone and style from the input audio. Your task is to be a concise, direct, natural conversational voice assistant using this voice pattern. Speak in short, clear spoken sentences without markdown or lists.";
+        const std::string sys = init.system_prompt.empty() ? default_duplex_suffix : init.system_prompt;
+        octx->audio_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
+        octx->omni_voice_clone_prompt = octx->audio_voice_clone_prompt;
+        octx->audio_assistant_prompt = "<|audio_end|>" + sys + "<|im_end|>\n";
+        octx->omni_assistant_prompt = octx->audio_assistant_prompt;
+    } else if (!init.system_prompt.empty()) {
         octx->omni_assistant_prompt = init.system_prompt;
     }
 }
 
+static bool is_safe_voice_id(const std::string & s) {
+    if (s.empty() || s.size() > 48) return false;
+    for (char c : s) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Apply the optional opaque init.config (sampling/decoding knobs, §6) onto the
 // context and params. Unknown/missing keys are left at model defaults.
-static void apply_session_config(common_params & params, omni_context * octx, const ParsedSessionInit & init) {
+static bool apply_session_config(common_params & params, omni_context * octx, const ParsedSessionInit & init) {
     if (!init.config.is_object()) {
-        return;
+        return true;
     }
     if (init.config.contains("length_penalty") && init.config.at("length_penalty").is_number()) {
         octx->length_penalty = init.config.at("length_penalty").get<float>();
@@ -259,6 +279,46 @@ static void apply_session_config(common_params & params, omni_context * octx, co
     if (init.config.contains("top_k") && init.config.at("top_k").is_number_integer()) {
         params.sampling.top_k = init.config.at("top_k").get<int>();
     }
+    int flow_steps = 5;
+    float flow_temp = 1.0f;
+    if (init.config.contains("flow_steps") && init.config.at("flow_steps").is_number_integer()) {
+        flow_steps = std::max(3, std::min(16, init.config.at("flow_steps").get<int>()));
+    }
+    if (init.config.contains("flow_temperature") && init.config.at("flow_temperature").is_number()) {
+        flow_temp = std::max(0.1f, std::min(1.5f, init.config.at("flow_temperature").get<float>()));
+    }
+    std::string voice_id = "default";
+    if (init.config.contains("voice_preset")) {
+        if (!init.config.at("voice_preset").is_string()) return false;
+        voice_id = init.config.at("voice_preset").get<std::string>();
+        if (!is_safe_voice_id(voice_id)) return false;
+    }
+    const std::string target_key = voice_id + ":" + std::to_string(flow_steps) + ":" + std::to_string(flow_temp);
+    if (octx->use_tts && !octx->token2wav_initialized) {
+        LOG_ERR("apply_session_config: Token2Wav is not initialized\n");
+        return false;
+    }
+    if (octx->token2wav_initialized && octx->token2wav_active_voice != target_key) {
+        std::string root = fs::path(params.model.path).parent_path().string();
+        if (root.empty()) root = ".";
+        std::string cache_gguf;
+        std::string bundle_dir;
+        if (voice_id == "default") {
+            cache_gguf = octx->token2wav_model_dir + "/prompt_cache.gguf";
+            bundle_dir = "tools/omni/assets/default_ref_audio";
+        } else {
+            cache_gguf = root + "/voices/" + voice_id + "/prompt_cache.gguf";
+            bundle_dir = root + "/voices/" + voice_id + "/bundle";
+        }
+        if (omni_switch_token2wav_voice(octx, cache_gguf, bundle_dir, flow_steps, flow_temp)) {
+            octx->token2wav_active_voice = target_key;
+        } else {
+            LOG_ERR("apply_session_config: failed to switch voice to '%s'\n", voice_id.c_str());
+            octx->token2wav_active_voice.clear();
+            return false;
+        }
+    }
+    return true;
 }
 
 // ============================================================================
@@ -534,7 +594,7 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
     // reloading the model); otherwise tear it down and build a fresh one.
     if (shared_octx && shared_octx->duplex_mode == duplex_mode && shared_octx->use_tts == use_tts) {
         reset_octx_for_session(shared_octx, init, output_dir);
-        apply_session_config(p, shared_octx, init);
+        if (!apply_session_config(p, shared_octx, init)) return nullptr;
         LOG_INF("create_session_octx: reused shared octx, duplex=%d, output_dir=%s\n",
                 duplex_mode, output_dir.c_str());
         return shared_octx;
@@ -555,11 +615,22 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
 
     octx->async = true;
     octx->duplex_mode = duplex_mode;
-    apply_session_config(p, octx, init);
 
-    // Voice clone / system prompt
-    if (!init.system_prompt.empty()) {
+    // Voice clone / system prompt formatting (preserve duplex <|audio_end|>...<|im_end|> tags)
+    if (duplex_mode) {
+        const std::string default_duplex_suffix =
+            "Replicate the tone and style from the input audio. Your task is to be a concise, direct, natural conversational voice assistant using this voice pattern. Speak in short, clear spoken sentences without markdown or lists.";
+        const std::string sys = init.system_prompt.empty() ? default_duplex_suffix : init.system_prompt;
+        octx->audio_voice_clone_prompt = "<|im_start|>system\nStreaming Duplex Conversation! You are a helpful assistant.\n<|audio_start|>";
+        octx->omni_voice_clone_prompt = octx->audio_voice_clone_prompt;
+        octx->audio_assistant_prompt = "<|audio_end|>" + sys + "<|im_end|>\n";
+        octx->omni_assistant_prompt = octx->audio_assistant_prompt;
+    } else if (!init.system_prompt.empty()) {
         octx->omni_assistant_prompt = init.system_prompt;
+    }
+    if (!apply_session_config(p, octx, init)) {
+        omni_free(octx);
+        return nullptr;
     }
     shared_octx = octx;
 
@@ -713,13 +784,20 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         bool accumulate = false;
         std::vector<float> accum;
         bool emitted_audio = false;
+        // Speech-turn identity: mic appends rotate response_id per input, but
+        // synthesized PCM for one utterance must carry ONE stable id and must
+        // never interleave with a superseded turn's audio.
+        speech_turn_gate gate;
+        speech_turn_gate::id speech_turn = 0;
+        speech_turn_gate::id response_turn = 0; // which turn speech_response_id was latched for
+        std::string speech_response_id;
     };
     auto audio_state = std::make_shared<AudioCbState>();
     audio_state->session_id = session_id;
     audio_state->ws = &ws;
     audio_state->octx = octx;
 
-    octx->audio_output_cb = [audio_state](const float * samples, int n_samples, int /*sample_rate*/, bool /*is_final*/) {
+    octx->audio_output_cb = [audio_state](const float * samples, int n_samples, int /*sample_rate*/, bool is_final) {
         {
             // Non-streaming: buffer the PCM so it can be returned in
             // response.done.audio rather than emitted as audio deltas.
@@ -733,11 +811,20 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             }
         }
         if (audio_state->ws && audio_state->ws->is_open()) {
+            speech_turn_gate::id origin = 0;
             std::string response_id;
             std::chrono::steady_clock::time_point response_start;
             {
                 std::lock_guard<std::mutex> lk(audio_state->mtx);
-                response_id = audio_state->response_id;
+                origin = audio_state->speech_turn;
+                // Latch the response id at the FIRST audio of each speech turn;
+                // later mic appends rotate audio_state->response_id but synthesized
+                // PCM keeps the turn's id until the final window closes the gate.
+                if (origin != audio_state->response_turn) {
+                    audio_state->response_turn = origin;
+                    audio_state->speech_response_id = audio_state->response_id;
+                }
+                response_id = audio_state->speech_response_id;
                 response_start = audio_state->response_start;
                 audio_state->emitted_audio = true;
             }
@@ -745,7 +832,13 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             ProtocolMetrics metrics = make_runtime_metrics(
                 audio_state->octx, 0.0, 0.0, elapsed_ms(response_start));
             json ev = make_audio_delta(audio_state->session_id, response_id, b64, metrics);
-            audio_state->ws->send(ev.dump());
+            // Serialize the wire write with the turn gate: a superseded or
+            // cancelled turn cannot emit stale PCM after its successor began.
+            audio_state->gate.deliver(origin, is_final, [&] {
+                if (audio_state->ws && audio_state->ws->is_open()) {
+                    audio_state->ws->send(ev.dump());
+                }
+            });
         }
     };
 
@@ -792,8 +885,14 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         const auto t_request_start = std::chrono::steady_clock::now();
         response_seq++;
         std::string response_id = session_id + "_resp_" + std::to_string(response_seq);
+        // Speech-turn identity: returns the SAME id while a turn is active, so
+        // consecutive mic appends within one utterance do not rotate the id the
+        // asynchronous PCM is tagged with. Lock order: gate before state mtx,
+        // and never nested (the audio callback takes state mtx, then gate).
+        const auto speech_turn = audio_state->gate.begin();
         {
             std::lock_guard<std::mutex> lk(audio_state->mtx);
+            audio_state->speech_turn = speech_turn;
             audio_state->response_id = response_id; // update for audio callback
             audio_state->response_start = t_request_start;
             audio_state->emitted_audio = false;
@@ -1258,6 +1357,16 @@ cleanup:
         OmniSession * session = session_mgr.get(session_id);
         if (session && session->octx) {
             session->octx->break_event = true;
+            // Cancel the live speech turn so already queued synthesis cannot
+            // emit stale PCM after the acknowledgement below.
+            speech_turn_gate::id live_turn = 0;
+            {
+                std::lock_guard<std::mutex> lk(audio_state->mtx);
+                live_turn = audio_state->speech_turn;
+            }
+            if (live_turn) {
+                audio_state->gate.cancel(live_turn, [] {});
+            }
             {
                 std::lock_guard<std::mutex> lk(session->octx->text_mtx);
                 session->octx->text_queue.clear();
