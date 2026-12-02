@@ -1004,7 +1004,7 @@ static void kv_cache_slide_window(struct omni_context* ctx_omni, common_params* 
             // 原行为是丢掉 [n_keep, n_past)，模型立刻失忆 → 连续长对话下触发后模型会
             // 陷入长时间 LISTEN / 彻底失控（case 3、case 4）。
             // 改为按 tail window 保留最近 target_keep_tokens，通过左移 KV 对齐位置。
-            const int target_keep_tokens = std::max(n_ctx / 4, 2048);
+            const int target_keep_tokens = std::max(n_ctx / 2, 2048);  // keep half on slide (was a quarter)
             int keep_from = ctx_omni->n_past - target_keep_tokens;
             keep_from = std::max(keep_from, ctx_omni->n_keep);
             int n_discard = keep_from - ctx_omni->n_keep;
@@ -1033,7 +1033,7 @@ static void kv_cache_slide_window(struct omni_context* ctx_omni, common_params* 
             }
         } else {
             // 保留约 n_ctx/4 的上下文，按 round boundary 对齐截断
-            const int target_keep_tokens = std::max(n_ctx / 4, 2048);
+            const int target_keep_tokens = std::max(n_ctx / 2, 2048);  // keep half on slide (was a quarter)
             const int min_keep_from_pos  = ctx_omni->n_past - target_keep_tokens;
 
             int keep_from = rounds[total_rounds - 2];

@@ -27,7 +27,7 @@ timeout 90 docker run -d --name minicpm-cpp-duplex-f16 \
   -v /tmp/minicpm-cpp-out:/out \
   --entrypoint /opt/nvidia/nvidia_entrypoint.sh \
   nvidia/cuda:12.8.1-devel-ubuntu24.04 \
-  ./build-cuda/bin/llama-omni-server --host 127.0.0.1 --port 19060 -c 4096 \
+  ./build-cuda/bin/llama-omni-server --host 127.0.0.1 --port 19060 -c 12288 \
   -ctk q8_0 -ctv q8_0 -ngl 99 --repeat-penalty 1.05 --temp 0.7 -m /poc/gguf-q8/MiniCPM-o-4_5-Q8_0.gguf
 
 step "4. Health check (model load can take several minutes)"
