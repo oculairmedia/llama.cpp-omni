@@ -1,0 +1,4 @@
+{"run": 1, "init_s": 57.4, "first_text_s": 1.068, "first_audio_s": 1.329, "spoke_during_s": 1.329, "audio_s": 4.6, "text": " The inventory code is 123456.\n"}
+{"run": 2, "init_s": 18.81, "first_text_s": 0.608, "first_audio_s": 0.843, "spoke_during_s": 0.843, "audio_s": 2.36, "text": " It's an inventory code."}
+{"run": 3, "init_s": 18.21, "first_text_s": 0.675, "first_audio_s": 0.999, "spoke_during_s": 0.999, "audio_s": 12.8, "text": " Sure, I can help you with that. Please share the code so I can check it for\n you. Hi there! Could you please provide the inventory code first? That way I can t"}
+{"summary": true, "runs_ok": 3, "runs": 3, "median_first_audio_s": 0.999, "median_init_s": 18.81, "median_audio_s": 4.6}

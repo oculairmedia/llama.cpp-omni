@@ -47,32 +47,41 @@ async def run_once(url, pcm, voice, prompt, chunk):
             audio_samples = 0
             text = []
 
+            first_audio_any = None
+
             async def reader():
-                nonlocal first_text, first_audio, audio_samples
+                nonlocal first_text, first_audio, first_audio_any, audio_samples
                 quiet_since = None
                 async for m in ws:
                     if m.type != aiohttp.WSMsgType.TEXT:
                         return
                     e = json.loads(m.data)
                     now = time.monotonic()
+                    after_speech = now >= speech_end
                     if e.get("kind") == "text" and e.get("text"):
                         text.append(e["text"])
-                        first_text = first_text or now
+                        if after_speech:
+                            first_text = first_text or now
                     elif e.get("kind") == "audio" and e.get("audio"):
                         audio_samples += len(base64.b64decode(e["audio"])) // 4
-                        first_audio = first_audio or now
+                        first_audio_any = first_audio_any or now
+                        if after_speech:
+                            first_audio = first_audio or now
                     if first_audio and e.get("kind") == "listen":
                         quiet_since = quiet_since or now
                         if now - quiet_since > 2.5:
                             return
 
-            task = asyncio.create_task(reader())
             stream = np.concatenate([pcm, np.zeros(16000 * 15, dtype=np.float32)])
             frame_s = chunk / 16000
+            # Real-time pacing makes the end of caller speech a fixed point in time.
+            # Use the last voiced 100 ms window, not the end of the file: fixtures carry trailing silence.
+            win = 1600
+            voiced = [i for i in range(len(pcm) // win) if np.sqrt(np.mean(pcm[i*win:(i+1)*win] ** 2)) > 0.01]
             start = time.monotonic()
+            speech_end = start + ((voiced[-1] + 1) * win if voiced else len(pcm)) / 16000
+            task = asyncio.create_task(reader())
             for i, off in enumerate(range(0, len(stream), chunk)):
-                if off >= len(pcm) and speech_end is None:
-                    speech_end = time.monotonic()
                 fr = stream[off:off + chunk]
                 fr = np.pad(fr, (0, chunk - len(fr)))
                 await ws.send_json({"type": "input.append",
@@ -85,7 +94,10 @@ async def run_once(url, pcm, voice, prompt, chunk):
             except asyncio.TimeoutError:
                 task.cancel()
     rel = lambda t: round(t - speech_end, 3) if (t and speech_end) else None
+    # first_audio_s: latency of the first reply after the caller stops.
+    # spoke_during_s: negative means the model began talking that long before the caller finished.
     return {"init_s": round(init_s, 2), "first_text_s": rel(first_text), "first_audio_s": rel(first_audio),
+            "spoke_during_s": rel(first_audio_any),
             "audio_s": round(audio_samples / 24000, 2), "text": "".join(text)[:160]}
 
 

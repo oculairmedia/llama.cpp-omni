@@ -1,0 +1,5 @@
+{"run": 1, "init_s": 49.78, "first_text_s": 0.547, "first_audio_s": 0.81, "spoke_during_s": 0.81, "audio_s": 0.76, "text": "Okay."}
+{"run": 2, "init_s": 0.14, "first_text_s": 0.67, "first_audio_s": 0.946, "spoke_during_s": 0.946, "audio_s": 3.8, "text": " Okay, please check the inventory code and tell me what it is."}
+{"run": 3, "init_s": 0.14, "first_text_s": 1.047, "first_audio_s": 1.239, "spoke_during_s": 1.239, "audio_s": 0.84, "text": " Okay."}
+{"run": 4, "init_s": 0.15, "first_text_s": 0.597, "first_audio_s": 0.823, "spoke_during_s": 0.823, "audio_s": 8.96, "text": "Sure, can you sharethe inventory codewith me? Ican look up and check\nfor you right away.OK."}
+{"summary": true, "runs_ok": 4, "runs": 4, "median_first_audio_s": 0.884, "median_init_s": 0.145, "median_audio_s": 2.32}

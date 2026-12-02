@@ -1,0 +1,6 @@
+{"run": 1, "init_s": 29.72, "first_text_s": 0.668, "first_audio_s": 1.148, "spoke_during_s": 1.148, "audio_s": 15.12, "text": "The inventory code is 12345A. It's a unique identifier used in oursystem.Inventory codes help us keep track of items, likeproducts or materials, so we can manag"}
+{"run": 2, "init_s": 29.62, "first_text_s": 0.674, "first_audio_s": 1.055, "spoke_during_s": 1.055, "audio_s": 3.8, "text": " The inventory code is S2789- X."}
+{"run": 3, "init_s": 29.3, "first_text_s": 0.631, "first_audio_s": 0.958, "spoke_during_s": 0.958, "audio_s": 3.92, "text": " Sure thing. I'll check the\n code right now."}
+{"summary": true, "runs_ok": 3, "runs": 3, "median_first_audio_s": 1.055, "median_init_s": 29.62, "median_audio_s": 3.92}
+
+[exit code: 0]

@@ -9619,6 +9619,21 @@ static bool duplex_init_emb_cache(omni_context * ctx_omni, common_params * param
         return false;
     }
 
+    // The pipeline (and its cache) is destroyed at every session end, and building the cache
+    // reads the whole LLM GGUF from disk (~18 s for F16). Keep one copy per model path for the
+    // life of the process and hand each new pipeline a copy.
+    static std::mutex persisted_mtx;
+    static std::string persisted_path;
+    static DuplexTokenEmbCache persisted;
+    {
+        std::lock_guard<std::mutex> lk(persisted_mtx);
+        if (persisted.initialized && persisted_path == gguf_path) {
+            dup->emb_cache = persisted;
+            print_with_timestamp("[Duplex Stage 3] emb_cache reused from process cache\n");
+            return true;
+        }
+    }
+
     struct ggml_context * ctx_meta = NULL;
     struct gguf_init_params gp = { /*.no_alloc=*/ false, /*.ctx=*/ &ctx_meta };
     struct gguf_context * ctx_gguf = gguf_init_from_file(gguf_path.c_str(), gp);
@@ -9704,6 +9719,11 @@ static bool duplex_init_emb_cache(omni_context * ctx_omni, common_params * param
         "[Duplex Stage 3] emb_cache initialized: %zu texts, %d rows, hidden=%d, src=%s\n",
         dup->emb_cache.text_emb.size(), total_rows_loaded, (int)hidden,
         type_name_str.c_str());
+    {
+        std::lock_guard<std::mutex> lk(persisted_mtx);
+        persisted = dup->emb_cache;
+        persisted_path = gguf_path;
+    }
     return true;
 }
 
@@ -10102,10 +10122,14 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 size_t p = response.find(t);
                 if (p != std::string::npos) response = response.substr(0, p);
             }
-            size_t speak_pos = response.find("<|speak|>");
-            while (speak_pos != std::string::npos) {
-                response.erase(speak_pos, std::string("<|speak|>").length());
-                speak_pos = response.find("<|speak|>");
+            // Inline control markers: remove without truncating (matches the simplex path).
+            static const std::vector<std::string> inline_tokens = {"<|speak|>", "<think>", "</think>"};
+            for (const auto & t : inline_tokens) {
+                size_t p = response.find(t);
+                while (p != std::string::npos) {
+                    response.erase(p, t.length());
+                    p = response.find(t);
+                }
             }
         }
 
