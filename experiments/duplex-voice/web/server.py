@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import time
 import json
 import sys
 from pathlib import Path
@@ -46,6 +47,7 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                 await to_browser({"type": "playback.stop"})
             handoff.on_barge = on_barge
             started = False
+            said_buf: list[str] = []
 
             async def browser_to_backend():
                 nonlocal started
@@ -118,6 +120,11 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                                     handoff.feed_agent(np.frombuffer(base64.b64decode(ev["audio"]), dtype="<f4"))
                                 elif kind == "listen":
                                     handoff.set_speaking(False)
+                                    if said_buf:
+                                        transcript_log("VOICE", "".join(said_buf))
+                                        said_buf.clear()
+                                elif kind == "text" and ev.get("text"):
+                                    said_buf.append(ev["text"])
                             except (ValueError, KeyError):
                                 pass
                         async with send_lock:
@@ -135,6 +142,8 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                     t.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
             finally:
+                if said_buf:                      # flush speech cut off by the call ending
+                    transcript_log("VOICE", "".join(said_buf))
                 await handoff.close()
                 # Always release the voice server's single session, even if a helper task failed.
                 if not backend.closed:
@@ -152,6 +161,17 @@ async def health(_request: web.Request) -> web.Response:
         async with client.get(BACKEND_HEALTH) as r:
             body = await r.text()
             return web.Response(text=body, status=r.status, content_type="application/json")
+
+
+CALL_LOG = Path(__file__).with_name("calls.log")
+
+
+def transcript_log(who: str, text: str):
+    """Append one line per utterance so a bad reply can be traced to what was heard and injected."""
+    text = " ".join(text.split())
+    if text:
+        with CALL_LOG.open("a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {who}: {text}\n")
 
 
 def make_app() -> web.Application:

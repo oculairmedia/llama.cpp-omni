@@ -65,9 +65,9 @@ QUESTIONS = {
     # Router for the agent handoff, asked in the same request (speculative fan-out).
     "needs_lookup": {
         "type": "noul",
-        "instructions": "To answer the user well, would an assistant need to look something up: the current "
-                        "time or date, live or recent information like weather, news, scores, or prices, or a web search?",
-        "criteria": {"true": "Answering needs the clock, live data, recent events, or searching the web",
+        "instructions": "To answer the user well, would an assistant need to check the clock or search for "
+                        "current or recent information it cannot know from memory?",
+        "criteria": {"true": "Answering needs the clock, current information, recent events, or a web search",
                      "false": "Small talk, opinions, jokes, or stable general knowledge anyone could answer from memory"},
     },
     "cancel_kind": {

@@ -14,6 +14,7 @@ handoff.* event for the on-page activity panel.
 """
 import asyncio
 import base64
+import re
 import io
 import json
 import os
@@ -39,12 +40,10 @@ MIN_SPEECH_S = 0.5        # ignore blips shorter than this
 MAX_UTTER_S = 20.0
 
 ROUTER_SYSTEM = (
-    "You route requests for a voice assistant. The assistant can chat but has no clock, "
-    "internet, or tools. Given what the user just said, decide whether it needs a background "
-    "worker that can check the current time/date or search the web (weather, news, prices, "
-    "facts it might not know, looking things up). Small talk, opinions, and general knowledge "
-    "the assistant can answer itself do NOT need the worker. Reply with JSON only: "
-    '{"handoff": true|false, "task": "<one-line task for the worker, in English>"}'
+    "You route requests for a voice assistant that can chat but cannot look anything up. Given what the "
+    "user just said, decide whether answering it needs a background worker that can check the clock or "
+    "search the web. Small talk, opinions, and stable knowledge do NOT need the worker. Reply with JSON "
+    'only: {"handoff": true|false, "task": "<the user\'s request, in their words>"}'
 )
 
 
@@ -56,10 +55,20 @@ def _wav_bytes(pcm: np.ndarray) -> bytes:
     return buf.getvalue()
 
 
+_CALL_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calls.log")
+
+
+def log_line(who: str, text: str):
+    text = " ".join((text or "").split())
+    if text:
+        with open(_CALL_LOG, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {who}: {text}\n")
+
+
 class Handoff:
     def __init__(self, notify, inject):
         self.notify = notify          # async (dict) -> None : send event to browser
-        self.inject = inject          # async (str) -> None  : send input.text to voice server
+        self._inject = inject         # async (str) -> None  : send input.text to voice server
         self.enabled = True
         self.actions_enabled = True
         self.buf = []
@@ -74,6 +83,10 @@ class Handoff:
         self.speaking = False
         self.last_frame = None
         self.on_barge = None          # async () -> None : stop the voice when the user cuts in
+
+    async def inject(self, note: str):
+        log_line("INJECT", note)
+        await self._inject(note)
 
     async def start(self):
         self.session = ClientSession(timeout=ClientTimeout(total=60))
@@ -208,8 +221,12 @@ class Handoff:
             if text is None:
                 text = await self._transcribe(audio)
             text = (text or "").strip()
-            if not text:
+            # An empty or near-empty transcript is not a request (noise, a cough, a cut turn).
+            if len(re.sub(r"[^a-z0-9]", "", text.lower())) < 3:
+                if text:
+                    await self.notify({"type": "handoff.skip", "text": text, "why": "too short"})
                 return
+            log_line("USER", text)
             await self.notify({"type": "handoff.heard", "text": text})
             # Fast path: everyday device actions (alarm/timer/reminder/cancel) decided by Jev in
             # ~150 ms and executed on the page. No agent, no generation.
@@ -244,9 +261,8 @@ class Handoff:
             await self.notify({"type": "handoff.start", "task": task,
                                "seconds": round(time.monotonic() - t0, 2)})
             await self.inject(
-                "CHECKING NOW: your helper is looking up: " + task +
-                ". Say one short line that you're checking, then STOP. Do not answer it yourself "
-                "and do not say you can't find it.")
+                "SPEAK:USER ASKED: \"" + text + "\". Your helper is looking this up now. Say one short line "
+                "that you're checking, then STOP. Do not answer it yourself and do not guess.")
             result = await voice_worker.run(task)
             elapsed = round(time.monotonic() - t0, 2)
             if result.get("ok"):
@@ -254,14 +270,14 @@ class Handoff:
                                    "answer": result["answer"], "tools": result.get("tools", []),
                                    "seconds": elapsed})
                 await self.inject(
-                    "SPEAK:HELPER ANSWER for '" + task + "': " + result["answer"] +
-                    " Tell the user this now in one or two English sentences. Lead with the answer. "
-                    "If you said anything earlier that disagrees, this answer replaces it.")
+                    "SPEAK:HELPER ANSWER to the user's question \"" + text + "\": " + result["answer"] +
+                    " Answer the user's question with this now, in one or two English sentences. "
+                    "Lead with the answer. Anything you said earlier that disagrees is replaced by this.")
             else:
                 await self.notify({"type": "handoff.error", "task": task,
                                    "error": result.get("error", "no answer"), "seconds": elapsed})
                 await self.inject(
-                    "SPEAK:HELPER FAILED for '" + task + "'. Tell the user in one short English sentence "
+                    "SPEAK:HELPER FAILED for the user's question \"" + text + "\". Tell the user in one short English sentence "
                     "that you couldn't get that right now.")
         except asyncio.CancelledError:
             raise
