@@ -41,7 +41,7 @@
 </head>
 <body>
 <h1>MiniCPM-o 4.5 C++ CUDA Full-Duplex (F16 + Silero VAD)</h1>
-<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: actions-1</small></p>
+<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: tyger-1</small></p>
 <div class="row">
   <button id="start">Start Mic</button>
   <button id="stop" class="stop" disabled>Stop</button>
@@ -119,6 +119,7 @@
 <div class="row">
   <label title="Transcribe your turns and hand real work (time, weather, lookups) to a background agent; its answer is fed back into the voice"><input type="checkbox" id="handoff" checked> Agent handoff</label>
   <label title="Alarms, timers, reminders decided by Jev in ~150 ms and run on this page, no agent"><input type="checkbox" id="actions-on" checked> Quick actions</label>
+  <label title="Tyger: a turn-taking model that hears your mic and the voice's playback, so it detects end of turn and real interruptions even on speakerphone. Off: a silence timer plus Fluid transcription."><input type="checkbox" id="tyger-on" checked> Tyger turns</label>
 </div>
 <div class="row" id="wake-row" title="Wake word runs locally in the browser; nothing is sent to the server until it fires. All settings apply live.">
   <label><input type="checkbox" id="wake-on"> Hotword</label>
@@ -220,7 +221,8 @@ function addAgentEvent(e) {
                    'handoff.start': ['start', 'Working'], 'handoff.result': ['result', 'Answer'],
                    'handoff.error': ['error', 'Failed'], 'handoff.config': ['skip', 'Handoff'],
                    'action.set': ['action', 'Action'], 'action.cancel': ['action', 'Cancel'],
-                   'action.fired': ['result', 'Ringing'], 'action.error': ['error', 'Action failed'] };
+                   'action.fired': ['result', 'Ringing'], 'action.error': ['error', 'Action failed'],
+                   'handoff.turns': ['skip', 'Turns'], 'handoff.barge': ['start', 'Interrupted'] };
   const [cls, label] = labels[e.type] || ['skip', e.type];
   let body = '';
   if (e.type === 'handoff.heard') body = `"${e.text}"`;
@@ -232,6 +234,8 @@ function addAgentEvent(e) {
   else if (e.type === 'action.set' || e.type === 'action.cancel') body = e.say;
   else if (e.type === 'action.fired') body = e.kind === 'reminder' ? e.label : e.kind;
   else if (e.type === 'action.error') body = e.error;
+  else if (e.type === 'handoff.turns') body = e.engine === 'tyger' ? 'Tyger' : `energy timer${e.why ? ' (' + e.why + ')' : ''}`;
+  else if (e.type === 'handoff.barge') body = `you cut in (${e.onset_s}s after you started)`;
   if (!agentCleared) { agentEl.textContent = ''; agentCleared = true; }
   const row = document.createElement('div');
   row.className = 'row-ev ' + cls;
@@ -524,6 +528,7 @@ startBtn.onclick = async () => {
           voice_preset: voicePreset,
           handoff: handoffChk.checked,
           actions: actionsChk.checked,
+          tyger: document.getElementById('tyger-on').checked,
           ...(voicePreset === 'default' ? {} : { flow_steps: 8, flow_temperature: 0.72 })
         }
       };
@@ -549,6 +554,13 @@ startBtn.onclick = async () => {
         } else { awake = true; }
       } else if (e.type && e.type.startsWith('handoff.')) {
         addAgentEvent(e);
+      } else if (e.type === 'playback.stop') {
+        // Tyger barge-in: drop queued speech immediately so the user is not talked over.
+        player.init();  // stops every queued source, keeps the AudioContext
+        playingUntil = 0; activeTurnEl = null;
+        setBadge('LISTENING', 'listen');
+      } else if (e.type === 'input.interrupt.ack') {
+        // server confirmed the interrupt
       } else if (e.type === 'action.set') {
         addAct(e); addAgentEvent(e);
       } else if (e.type === 'action.cancel') {

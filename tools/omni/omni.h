@@ -635,6 +635,9 @@ bool clean_kvcache(struct omni_context * ctx_omni);
 // decode. Returns false if the session is not in duplex mode.
 bool omni_duplex_inject_text(struct omni_context * ctx_omni, const std::string & text);
 
+// Stop the current reply now (external barge-in). Thread-safe.
+bool omni_duplex_interrupt(struct omni_context * ctx_omni);
+
 // Switch C++ Token2Wav voice stream cache in place from a pre-exported prompt_cache.gguf
 // or a PromptBundle directory without reloading encoder/flow/vocoder weights.
 bool omni_switch_token2wav_voice(struct omni_context * ctx_omni,

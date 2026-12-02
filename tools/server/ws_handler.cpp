@@ -887,6 +887,16 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
 
         // input.text: inject a note (agent result, state) into the live duplex context. It is
         // prefilled before the next decode; the model decides whether and how to say it.
+        // input.interrupt: an external turn-taker (Tyger) heard the user cut in; stop speaking.
+        if (msg_type == "input.interrupt") {
+            const bool ok = omni_duplex_interrupt(octx);
+            json ack;
+            ack["type"] = "input.interrupt.ack";
+            ack["ok"] = ok;
+            send_event(ack);
+            continue;
+        }
+
         if (msg_type == "input.text") {
             std::string text;
             if (msg.contains("text") && msg.at("text").is_string()) {

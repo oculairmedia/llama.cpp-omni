@@ -4863,6 +4863,22 @@ void omni_free(struct omni_context * ctx_omni) {
     delete ctx_omni;
 }
 
+bool omni_duplex_interrupt(struct omni_context * ctx_omni) {
+    if (!ctx_omni || !ctx_omni->duplex_mode) return false;
+    // Same path as an in-model barge-in: the TTS thread drops queued speech and its KV, the LLM
+    // thread drops pending prefill/decode, and the next decode clears the flag.
+    ctx_omni->break_event.store(true);
+    ctx_omni->speak_nudge_units.store(0);
+    if (ctx_omni->duplex) {
+        ctx_omni->duplex->llm_cv.notify_all();
+    }
+    if (ctx_omni->tts_thread_info) {
+        ctx_omni->tts_thread_info->cv.notify_all();
+    }
+    print_with_timestamp("Duplex: external interrupt (barge-in)\n");
+    return true;
+}
+
 bool omni_duplex_inject_text(struct omni_context * ctx_omni, const std::string & text) {
     if (!ctx_omni || !ctx_omni->duplex_mode || text.empty()) return false;
     std::lock_guard<std::mutex> lk(ctx_omni->injected_text_mtx);

@@ -13,6 +13,7 @@ decision is made here, on the user's own words. Every step is reported to the br
 handoff.* event for the on-page activity panel.
 """
 import asyncio
+import base64
 import io
 import json
 import os
@@ -20,12 +21,15 @@ import time
 import wave
 
 import numpy as np
-from aiohttp import ClientSession, ClientTimeout, FormData
+from aiohttp import ClientSession, ClientTimeout, FormData, WSMsgType
 
 import actions
 import voice_worker
 
 STT_URL = os.environ.get("VOICE_STT_URL", "http://127.0.0.1:8882/v1/audio/transcriptions")
+# Tyger turn-taking service (endpoint + transcript + echo-aware barge-in). Empty disables it;
+# the energy cutter + Fluid STT path is the fallback when it is off or unreachable.
+TYGER_URL = os.environ.get("VOICE_TYGER_URL", "ws://127.0.0.1:8890/ws")
 ROUTER_MODEL = os.environ.get("VOICE_ROUTER_MODEL", "claude-haiku-5-5")
 SR = 16000
 SPEECH_RMS = 0.004        # frame energy treated as speech (post-AGC browser audio)
@@ -64,19 +68,90 @@ class Handoff:
         self.in_speech = False
         self.busy = set()
         self.session = None
+        self.tyger = None             # Tyger turn-taking socket, when available
+        self.tyger_task = None
+        self.tyger_enabled = True
+        self.speaking = False
+        self.last_frame = None
+        self.on_barge = None          # async () -> None : stop the voice when the user cuts in
 
     async def start(self):
         self.session = ClientSession(timeout=ClientTimeout(total=60))
+        if TYGER_URL and self.tyger_enabled:
+            try:
+                self.tyger = await self.session.ws_connect(TYGER_URL, timeout=3, max_msg_size=4 * 1024 * 1024)
+                ready = await self.tyger.receive_json(timeout=5)
+                if ready.get("type") != "ready":
+                    raise RuntimeError(str(ready))
+                self.tyger_task = asyncio.create_task(self._tyger_reader())
+                await self.notify({"type": "handoff.turns", "engine": "tyger"})
+            except Exception as e:
+                self.tyger = None
+                await self.notify({"type": "handoff.turns", "engine": "energy",
+                                   "why": f"tyger unavailable: {type(e).__name__}"})
+
+    async def _tyger_send(self, msg: dict):
+        if self.tyger is not None and not self.tyger.closed:
+            try:
+                await self.tyger.send_str(json.dumps(msg))
+            except Exception:
+                self.tyger = None
+
+    def feed_agent(self, pcm24k: np.ndarray):
+        """Voice playback audio (24 kHz float32) for Tyger's echo-aware barge-in."""
+        if self.tyger is not None:
+            b64 = base64.b64encode(pcm24k.astype("<f4").tobytes()).decode()
+            asyncio.ensure_future(self._tyger_send({"type": "agent", "pcm_b64": b64, "sr": 24000}))
+
+    def set_speaking(self, speaking: bool):
+        if speaking != self.speaking:
+            self.speaking = speaking
+            asyncio.ensure_future(self._tyger_send({"type": "mode", "mode": "speaking" if speaking else "listen"}))
+
+    async def _tyger_reader(self):
+        try:
+            async for msg in self.tyger:
+                if msg.type != WSMsgType.TEXT:
+                    break
+                ev = json.loads(msg.data)
+                t = ev.get("type")
+                if t == "endpoint" and self.enabled:
+                    task = asyncio.create_task(self._handle(text=ev.get("text", "")))
+                    self.busy.add(task); task.add_done_callback(self.busy.discard)
+                elif t == "barge":
+                    await self.notify({"type": "handoff.barge", "onset_s": ev.get("onset_s"),
+                                       "yield_prob": ev.get("yield_prob")})
+                    if self.on_barge:
+                        await self.on_barge()
+                elif t == "frame":
+                    self.last_frame = ev
+        except Exception:
+            pass
+        finally:
+            self.tyger = None
+            # The browser socket may already be gone (call ended); never let this raise.
+            try:
+                await self.notify({"type": "handoff.turns", "engine": "energy", "why": "tyger disconnected"})
+            except Exception:
+                pass
 
     async def close(self):
         for t in list(self.busy):
             t.cancel()
+        if self.tyger_task:
+            self.tyger_task.cancel()
+        if self.tyger is not None and not self.tyger.closed:
+            await self.tyger.close()
         if self.session:
             await self.session.close()
 
     def feed(self, pcm: np.ndarray):
         """Feed one mic chunk (float32, 16 kHz). Cuts utterances by energy."""
         if not self.enabled or pcm.size == 0:
+            return
+        if self.tyger is not None:
+            b64 = base64.b64encode(pcm.astype("<f4").tobytes()).decode()
+            asyncio.ensure_future(self._tyger_send({"type": "user", "pcm_b64": b64}))
             return
         dur = pcm.size / SR
         rms = float(np.sqrt(np.mean(pcm ** 2)))
@@ -127,10 +202,12 @@ class Handoff:
         except json.JSONDecodeError:
             return {"handoff": False}
 
-    async def _handle(self, audio: np.ndarray):
+    async def _handle(self, audio: np.ndarray | None = None, text: str | None = None):
         t0 = time.monotonic()
         try:
-            text = await self._transcribe(audio)
+            if text is None:
+                text = await self._transcribe(audio)
+            text = (text or "").strip()
             if not text:
                 return
             await self.notify({"type": "handoff.heard", "text": text})

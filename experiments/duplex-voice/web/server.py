@@ -27,17 +27,28 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
 
             async def to_browser(event: dict):
                 if not ws.closed:
-                    async with send_lock:
-                        await ws.send_str(json.dumps(event))
+                    try:
+                        async with send_lock:
+                            await ws.send_str(json.dumps(event))
+                    except (ConnectionResetError, RuntimeError):
+                        pass
 
             async def to_backend_text(text: str):
                 if not backend.closed:
                     await backend.send_str(json.dumps({"type": "input.text", "text": text}))
 
             handoff = Handoff(notify=to_browser, inject=to_backend_text)
-            await handoff.start()
+
+            async def on_barge():
+                # Tyger heard the user cut in: stop the model and flush the page's queued audio.
+                if not backend.closed:
+                    await backend.send_str(json.dumps({"type": "input.interrupt"}))
+                await to_browser({"type": "playback.stop"})
+            handoff.on_barge = on_barge
+            started = False
 
             async def browser_to_backend():
+                nonlocal started
                 async for msg in ws:
                     if msg.type == WSMsgType.TEXT:
                         try:
@@ -62,6 +73,11 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                                     handoff.enabled = bool(cfg.pop("handoff"))
                                 if "actions" in cfg:
                                     handoff.actions_enabled = bool(cfg.pop("actions"))
+                                if "tyger" in cfg:
+                                    handoff.tyger_enabled = bool(cfg.pop("tyger"))
+                                if not started:
+                                    started = True
+                                    await handoff.start()
                                 # With handoff on, the voice must defer lookups instead of refusing
                                 # them; supply that prompt when the client sends none.
                                 # "prompt_variant" picks a named prompt for A/B tests; otherwise the
@@ -92,6 +108,18 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
             async def backend_to_browser():
                 async for msg in backend:
                     if msg.type == WSMsgType.TEXT:
+                        # Tap the voice's own output for Tyger: playback audio and speaking state.
+                        if '"response.output.delta"' in msg.data:
+                            try:
+                                ev = json.loads(msg.data)
+                                kind = ev.get("kind")
+                                if kind == "audio" and ev.get("audio"):
+                                    handoff.set_speaking(True)
+                                    handoff.feed_agent(np.frombuffer(base64.b64decode(ev["audio"]), dtype="<f4"))
+                                elif kind == "listen":
+                                    handoff.set_speaking(False)
+                            except (ValueError, KeyError):
+                                pass
                         async with send_lock:
                             await ws.send_str(msg.data)
                     elif msg.type == WSMsgType.BINARY:
@@ -108,6 +136,9 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                 await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 await handoff.close()
+                # Always release the voice server's single session, even if a helper task failed.
+                if not backend.closed:
+                    await backend.close()
     return ws
 
 
