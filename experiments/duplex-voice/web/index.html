@@ -35,7 +35,7 @@
 </head>
 <body>
 <h1>MiniCPM-o 4.5 C++ CUDA Full-Duplex (F16 + Silero VAD)</h1>
-<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: agent-handoff-1</small></p>
+<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: english-ref-1</small></p>
 <div class="row">
   <button id="start">Start Mic</button>
   <button id="stop" class="stop" disabled>Stop</button>
@@ -54,7 +54,7 @@
       <option value="1.0">Conservative (1.0)</option>
     </select>
   </label>
-  <label><input type="checkbox" id="fast-mic" checked> 500 ms mic frames (experimental)</label>
+  <label><input type="checkbox" id="fast-mic"> 500 ms mic frames (experimental)</label>
   <label><input type="checkbox" id="half-duplex"> Speakerphone (no barge-in)</label>
   <label class="row" style="display:flex;align-items:center;gap:6px">echo gate
     <input type="range" id="echo-gate" min="0" max="3" step="0.25" value="1.75" style="width:90px" title="While the assistant speaks, mic frames below this multiple of the playback level are attenuated. 0 disables level gating.">

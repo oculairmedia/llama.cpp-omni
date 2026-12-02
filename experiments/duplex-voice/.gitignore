@@ -5,3 +5,4 @@ web/*.log
 *.wav
 *.f32
 voices/
+.typesafe_key

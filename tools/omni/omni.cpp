@@ -5744,9 +5744,6 @@ static bool generate_audio_tokens_local(
     // - 单工模式: 500 (允许更长的生成，靠 EOS 结束)
     // Intermediate units stay real-time paced. The final unit must also
     // speak any text left over from preceding units before the cache resets.
-    const int max_audio_tokens = ctx_omni->duplex_mode && !is_end_of_turn ? 26 : 500;
-    print_with_timestamp("TTS Local: mode=%s, max_audio_tokens=%d\n",
-                         ctx_omni->duplex_mode ? "duplex" : "simplex", max_audio_tokens);
     // 统计本轮已条件化的文本 token 总量，供轮次结束时的欠账判断使用。
     // 轮次边界：duplex 模式下 chunk_idx 跨轮次持续递增（只在本会话首个 TTS 调用
     // 为 0），因此不能作为重置依据。改用“上一次调用是轮末 flush”作为新轮次信号。
@@ -5757,6 +5754,25 @@ static bool generate_audio_tokens_local(
     }
     ctx_omni->tts_prev_call_was_eot = is_end_of_turn;
     ctx_omni->tts_text_conditioned_total += n_tokens;
+
+    // Speech backlog: audio tokens the conditioned text needs (~6 per text token) minus those
+    // already spoken this turn. A fixed 26-token (~1 s) budget per unit cannot keep up with a
+    // model that writes ~10 text tokens (2-3 s of speech) per unit, so long replies built a
+    // backlog that was dropped at end of turn. Let an intermediate unit spend extra budget on
+    // the backlog (bounded), and never stop a final unit early while text is still owed.
+    constexpr float kAudioPerText = 6.0f;
+    constexpr int   kUnitBudget   = 26;
+    constexpr int   kMaxCatchUp   = 50;   // extra tokens per intermediate unit (~2 s audio)
+    const int owed_audio = std::max(0,
+        static_cast<int>(kAudioPerText * ctx_omni->tts_text_conditioned_total)
+        - static_cast<int>(ctx_omni->tts_all_generated_tokens.size()));
+    const int catch_up = ctx_omni->duplex_mode && !is_end_of_turn
+        ? std::min(kMaxCatchUp, std::max(0, owed_audio - kUnitBudget)) : 0;
+    const int max_audio_tokens = ctx_omni->duplex_mode && !is_end_of_turn
+        ? kUnitBudget + catch_up : 500;
+    print_with_timestamp("TTS Local: mode=%s, max_audio_tokens=%d owed_audio=%d catch_up=%d\n",
+                         ctx_omni->duplex_mode ? "duplex" : "simplex", max_audio_tokens,
+                         owed_audio, catch_up);
 
     // Verify TTS model is loaded
     if (!ctx_omni->ctx_tts_llama || !ctx_omni->model_tts) {
@@ -5955,8 +5971,10 @@ static bool generate_audio_tokens_local(
         if (is_eos) {
             // 轮次结束但欠账未清：话速估算表明仍有已条件化而未朗读的文本时，
             // 拒绝前两次过早的 EOS，让 talker 把欠的文本说完（SGLang owed-text drain 语义）。
-            const int owed_target = static_cast<int>(6.0f * ctx_omni->tts_text_conditioned_total);
-            if (ctx_omni->duplex_mode && is_end_of_turn && eos_suppressions < 2 &&
+            // Keep refusing the stop while owed text remains; the 500-token final cap and the
+            // owed target bound how long this can run. Two refusals dropped long backlogs.
+            const int owed_target = static_cast<int>(kAudioPerText * ctx_omni->tts_text_conditioned_total);
+            if (ctx_omni->duplex_mode && is_end_of_turn && eos_suppressions < 40 &&
                 ctx_omni->tts_text_conditioned_total >= 8 &&
                 (int)ctx_omni->tts_all_generated_tokens.size() < owed_target) {
                 ++eos_suppressions;
@@ -10586,11 +10604,16 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
             } else {
                 // 🔧 [与 Python 对齐] 非双工 TTS/voice-clone system prompt:
                 // <|im_start|>system\nprefix\n<|audio_start|>[ref_audio]<|audio_end|>suffix<|im_end|>\n
+                // Default to an English reference clip when present: the stock Chinese clip primes
+                // the duplex model toward Chinese speech, which surfaced as mid-reply language flips.
+                static const char * kEnRef = "tools/omni/assets/default_ref_audio/default_ref_audio_en.wav";
+                static const char * kZhRef = "tools/omni/assets/default_ref_audio/default_ref_audio.wav";
+                const char * default_ref = std::ifstream(kEnRef).good() ? kEnRef : kZhRef;
                 std::string system_ref_audio = !aud_fname.empty()
                     ? aud_fname
                     : (!ctx_omni->ref_audio_path.empty()
                         ? ctx_omni->ref_audio_path
-                        : "tools/omni/assets/default_ref_audio/default_ref_audio.wav");
+                        : default_ref);
                 print_with_timestamp("system prompt ref_audio: %s\n", system_ref_audio.c_str());
 
                 eval_string(ctx_omni, ctx_omni->params, voice_clone_prompt.c_str(),

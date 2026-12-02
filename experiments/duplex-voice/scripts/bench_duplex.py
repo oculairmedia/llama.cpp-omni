@@ -20,8 +20,10 @@ def load(path):
         return np.frombuffer(f.readframes(f.getnframes()), dtype="<i2").astype(np.float32) / 32768
 
 
-async def run_once(url, pcm, voice, prompt, chunk):
+async def run_once(url, pcm, voice, prompt, chunk, max_chunk=0):
     cfg = {"listen_prob_scale": 0.5, "force_listen_count": 2, "voice_preset": voice}
+    if max_chunk:
+        cfg["max_new_speak_tokens_per_chunk"] = max_chunk
     if voice != "default":
         cfg.update(flow_steps=8, flow_temperature=0.72)
     payload = {"mode": "full_duplex", "config": cfg}
@@ -69,7 +71,7 @@ async def run_once(url, pcm, voice, prompt, chunk):
                             first_audio = first_audio or now
                     if first_audio and e.get("kind") == "listen":
                         quiet_since = quiet_since or now
-                        if now - quiet_since > 2.5:
+                        if now - quiet_since > 8:
                             return
 
             stream = np.concatenate([pcm, np.zeros(16000 * 15, dtype=np.float32)])
@@ -98,7 +100,7 @@ async def run_once(url, pcm, voice, prompt, chunk):
     # spoke_during_s: negative means the model began talking that long before the caller finished.
     return {"init_s": round(init_s, 2), "first_text_s": rel(first_text), "first_audio_s": rel(first_audio),
             "spoke_during_s": rel(first_audio_any),
-            "audio_s": round(audio_samples / 24000, 2), "text": "".join(text)[:160]}
+            "audio_s": round(audio_samples / 24000, 2), "text": "".join(text)[:160], "text_chars": len("".join(text))}
 
 
 async def main():
@@ -108,12 +110,13 @@ async def main():
     ap.add_argument("--voice", default="default")
     ap.add_argument("--prompt", default="")
     ap.add_argument("--chunk", type=int, default=8000)
+    ap.add_argument("--max-chunk", type=int, default=0, help="max_new_speak_tokens_per_chunk; 0 = server default")
     ap.add_argument("--wav", default="/opt/stacks/minicpm-duplex-poc/fixtures/caller.wav")
     a = ap.parse_args()
     pcm = load(a.wav)
     results = []
     for i in range(a.runs):
-        r = await run_once(a.url, pcm, a.voice, a.prompt, a.chunk)
+        r = await run_once(a.url, pcm, a.voice, a.prompt, a.chunk, a.max_chunk)
         print(json.dumps({"run": i + 1, **r}), flush=True)
         results.append(r)
         await asyncio.sleep(2)
