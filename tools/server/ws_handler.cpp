@@ -16,6 +16,7 @@
 #include "speech-turn-gate.h"
 #include "omni.h"
 #include "common.h"
+#include "sampling.h"
 #include "llama.h"
 #include "log.h"
 #include "audition.h"
@@ -270,6 +271,10 @@ static bool apply_session_config(common_params & params, omni_context * octx, co
     if (init.config.contains("tts_temperature") && init.config.at("tts_temperature").is_number()) {
         octx->tts_temperature = init.config.at("tts_temperature").get<float>();
     }
+    // The LLM sampler is built once at omni_init and reused across sessions, so changing
+    // params.sampling alone would silently do nothing. Rebuild it when these values change.
+    const float old_temp = params.sampling.temp, old_top_p = params.sampling.top_p;
+    const int old_top_k = params.sampling.top_k;
     if (init.config.contains("temperature") && init.config.at("temperature").is_number()) {
         params.sampling.temp = init.config.at("temperature").get<float>();
     }
@@ -278,6 +283,18 @@ static bool apply_session_config(common_params & params, omni_context * octx, co
     }
     if (init.config.contains("top_k") && init.config.at("top_k").is_number_integer()) {
         params.sampling.top_k = init.config.at("top_k").get<int>();
+    }
+    if (octx->model && (params.sampling.temp != old_temp || params.sampling.top_p != old_top_p ||
+                        params.sampling.top_k != old_top_k)) {
+        common_sampler * fresh = common_sampler_init(octx->model, params.sampling);
+        if (!fresh) {
+            LOG_ERR("apply_session_config: failed to rebuild LLM sampler\n");
+            return false;
+        }
+        common_sampler_free(octx->ctx_sampler);
+        octx->ctx_sampler = fresh;
+        LOG_INF("apply_session_config: LLM sampler rebuilt (temp=%.2f top_p=%.2f top_k=%d)\n",
+                params.sampling.temp, params.sampling.top_p, params.sampling.top_k);
     }
     int flow_steps = 5;
     float flow_temp = 1.0f;

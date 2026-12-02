@@ -21,7 +21,7 @@ timeout 60 docker rm -f minicpm-cpp-duplex-f16 2>/dev/null && echo "removed stal
 step "3. Create F16 container (fresh, binds live in the poc dir)"
 timeout 90 docker run -d --name minicpm-cpp-duplex-f16 \
   --network host --gpus all --restart unless-stopped --stop-timeout 60 -w /src \
-  -e LD_LIBRARY_PATH=/src/build-cuda/bin -e OMNI_FAST_FIRST_AUDIO=1 \
+  -e LD_LIBRARY_PATH=/src/build-cuda/bin \
   -v $POC:/poc \
   -v $POC/omni:/src \
   -v /tmp/minicpm-cpp-out:/out \

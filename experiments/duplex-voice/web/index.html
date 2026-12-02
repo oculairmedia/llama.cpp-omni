@@ -68,10 +68,31 @@
   </label>
   <button id="preview-voice" class="sm" type="button">Preview Sample</button>
   <label>TTS temp:
-    <select id="tts-temp" disabled title="Experimental talker settings are temporarily unavailable">
+    <select id="tts-temp" title="Voice (talker) sampling temperature: lower = steadier, flatter delivery">
       <option value="0.65">0.65 (Steady)</option>
       <option value="0.72" selected>0.72 (Natural)</option>
       <option value="0.80">0.80 (Expressive)</option>
+    </select>
+  </label>
+  <label title="How much text the model writes before it hears you again; lower = interrupts land sooner but speech is choppier">Reply chunk:
+    <select id="chunk-tokens">
+      <option value="16">16 (Snappy)</option>
+      <option value="26" selected>26 (Default)</option>
+      <option value="40">40 (Smooth)</option>
+    </select>
+  </label>
+  <label title="Bias on ending a turn; above 1 = longer replies, below 1 = shorter">Reply length:
+    <select id="length-penalty">
+      <option value="0.8">Shorter</option>
+      <option value="1.0" selected>Default</option>
+      <option value="1.2">Longer</option>
+    </select>
+  </label>
+  <label title="Language model sampling temperature; lower = more literal and consistent">Word temp:
+    <select id="llm-temp">
+      <option value="0.5">0.5 (Literal)</option>
+      <option value="0.7" selected>0.7 (Default)</option>
+      <option value="0.9">0.9 (Loose)</option>
     </select>
   </label>
 </div>
@@ -140,6 +161,10 @@ const scaleSel = document.getElementById('scale');
 const voiceSel = document.getElementById('voice');
 const previewBtn = document.getElementById('preview-voice');
 const ttsTempSel = document.getElementById('tts-temp');
+const chunkTokensSel = document.getElementById('chunk-tokens');
+const lengthPenaltySel = document.getElementById('length-penalty');
+const llmTempSel = document.getElementById('llm-temp');
+const tuningControls = [ttsTempSel, chunkTokensSel, lengthPenaltySel, llmTempSel];
 const sysPromptEl = document.getElementById('sys-prompt');
 const statusEl = document.getElementById('status');
 const stateEl = document.getElementById('state');
@@ -211,6 +236,7 @@ function stop(reason) {
   stopBtn.disabled = true;
   scaleSel.disabled = false;
   voiceSel.disabled = previewBtn.disabled = sysPromptEl.disabled = false;
+  tuningControls.forEach(c => { c.disabled = false; });
   setBadge('IDLE');
   if (reason) statusEl.textContent = reason;
 }
@@ -223,7 +249,7 @@ startBtn.onclick = async () => {
   voiceSel.disabled = true;
   previewBtn.disabled = true;
   previewAudio?.pause();
-  ttsTempSel.disabled = true;
+  tuningControls.forEach(c => { c.disabled = true; });
   sysPromptEl.disabled = true;
   stopBtn.disabled = false;
   frameCount = 0;
@@ -254,6 +280,10 @@ startBtn.onclick = async () => {
         config: {
           listen_prob_scale: listenScale,
           force_listen_count: fastMic ? 2 : 1,
+          tts_temperature: parseFloat(ttsTempSel.value),
+          max_new_speak_tokens_per_chunk: parseInt(chunkTokensSel.value, 10),
+          length_penalty: parseFloat(lengthPenaltySel.value),
+          temperature: parseFloat(llmTempSel.value),
           voice_preset: voicePreset,
           ...(voicePreset === 'default' ? {} : { flow_steps: 8, flow_temperature: 0.72 })
         }
