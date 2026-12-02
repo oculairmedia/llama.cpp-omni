@@ -34,7 +34,8 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
 
 
 async def index(_request: web.Request) -> web.FileResponse:
-    return web.FileResponse(HTML_PATH)
+    # Never cache the harness: a stale copy silently keeps old client-side audio logic.
+    return web.FileResponse(HTML_PATH, headers={"Cache-Control": "no-store"})
 
 
 async def health(_request: web.Request) -> web.Response:
