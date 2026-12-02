@@ -56,3 +56,26 @@ for custom voices on a 24 GB card.
 
 Layer looping without a repair fine-tune damaged MiniCPM-o's language control. Keep the script
 (`gguf_repeat_layers.py`) for a future LoRA-repair experiment; don't deploy unrepaired loops.
+
+## Agent handoff demo
+
+MiniCPM-o has tool-call tokens, but OpenBMB states the duplex realtime path has no tool protocol
+(issue #1110). So the decision is made beside the model, on the user's own words:
+
+1. `web/server.py` (proxy) taps the mic stream; `web/handoff.py` cuts utterances by energy and
+   transcribes them with local Fluid STT (port 8882, must be running).
+2. A small router (Haiku 5.5 via LiteLLM) decides whether the request needs real work.
+3. `web/voice_worker.py` does the work in the background with read-only tools (current time,
+   SearXNG search). It cannot run commands or change anything.
+4. The proxy sends `input.text` to the server, which prefills it as a system turn before the next
+   decode: first "checking", then the answer. The voice model relays it in its own voice.
+
+Page: "Agent handoff" checkbox plus an activity panel (Heard / No tool / Working / Answer).
+
+Measured (en_* clips, through the proxy): weather handed off, answered in ~9-11 s, relayed;
+time answered in ~3 s, relayed; chat and science skipped and answered directly.
+Known rough edges: the voice sometimes starts guessing before the answer arrives; it can say
+"let me check" even when it answers itself; injected text adds ~30 tokens per note.
+
+A Letta Code agent (`voice-worker`) was created but not used: its shell could not be removed
+with toolset or deny settings, and a speech-driven agent must not have a shell.

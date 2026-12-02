@@ -14,6 +14,14 @@ UPSTREAM_DIR = Path("/opt/stacks/minicpm-duplex-poc/browser-demo/static/duplex/l
 HTML_PATH = Path(__file__).with_name("index.html")
 BACKEND_WS = "http://127.0.0.1:19060/backend"
 BACKEND_HEALTH = "http://127.0.0.1:19060/health"
+HANDOFF_PROMPT = (
+    "You are a friendly, relaxed person chatting on a live voice call. Talk casually and warmly, "
+    "like a real person, using contractions. Keep every reply to one or two short sentences, then "
+    "stop and let the other person talk. Always speak English. You can't see the time, date, "
+    "weather, news, or prices yourself, but a background helper looks those up for you: if asked, "
+    "say you'll check, then wait for its answer instead of guessing. Never make up facts, numbers, "
+    "or names."
+)
 
 
 async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
@@ -50,9 +58,14 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                                 await to_browser({"type": "handoff.config", "enabled": handoff.enabled})
                                 continue
                             if t == "session.init":
-                                cfg = (m.get("payload") or {}).get("config") or {}
+                                payload = m.setdefault("payload", {})
+                                cfg = payload.get("config") or {}
                                 if "handoff" in cfg:
                                     handoff.enabled = bool(cfg.pop("handoff"))
+                                # With handoff on, the voice must defer lookups instead of refusing
+                                # them; supply that prompt when the client sends none.
+                                if handoff.enabled and not (payload.get("system_prompt") or "").strip():
+                                    payload["system_prompt"] = HANDOFF_PROMPT
                                 msg_data = json.dumps(m)
                             else:
                                 msg_data = msg.data

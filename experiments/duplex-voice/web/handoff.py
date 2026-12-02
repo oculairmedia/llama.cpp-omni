@@ -141,7 +141,7 @@ class Handoff:
                                "seconds": round(time.monotonic() - t0, 2)})
             await self.inject(
                 "A background agent is now working on the user's request: " + task +
-                ". If you have not answered yet, briefly tell the user you are checking. "
+                ". Reply in English only. If you have not answered yet, briefly tell the user you are checking on it. "
                 "Do not guess the answer.")
             result = await voice_worker.run(task)
             elapsed = round(time.monotonic() - t0, 2)
@@ -152,13 +152,13 @@ class Handoff:
                 await self.inject(
                     "The background agent finished. Its answer to the user's request ('" + task +
                     "') is: " + result["answer"] +
-                    " Tell the user this answer now, naturally, in your own words.")
+                    " Tell the user this answer now in English, naturally, in one or two sentences.")
             else:
                 await self.notify({"type": "handoff.error", "task": task,
                                    "error": result.get("error", "no answer"), "seconds": elapsed})
                 await self.inject(
                     "The background agent could not complete the user's request ('" + task +
-                    "'). Briefly tell the user you couldn't find that out.")
+                    "'). Briefly tell the user in English that you couldn't find that out.")
         except asyncio.CancelledError:
             raise
         except Exception as e:  # never let a handoff failure break the call
