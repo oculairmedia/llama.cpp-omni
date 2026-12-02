@@ -1339,6 +1339,11 @@ static const char * sample_with_hidden_and_token(struct common_sampler * smpl, s
                 // listen_prob_bias = log(listen_prob_scale) ≈ (listen_prob_scale - 1.0) for small values
                 float listen_bias = (ctx_omni->listen_prob_scale - 1.0f) * 2.0f;  // 放大效果
                 logits[ctx_omni->special_token_listen] += listen_bias;
+                // An injected note asked to be spoken now: push the first decision of the unit
+                // away from <|listen|>. Applies only while the model is still choosing to start.
+                if (ctx_omni->speak_nudge_units.load() > 0 && ctx_omni->slide_last_was_listen.load()) {
+                    logits[ctx_omni->special_token_listen] -= 8.0f;
+                }
             }
             
             // 2. 🔧 [与 Python 对齐] 禁止采样 <|tts_pad|> token
@@ -10357,8 +10362,14 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
                 notes.swap(ctx_omni->injected_text_queue);
             }
             for (const auto & note : notes) {
+                // A note starting "SPEAK:" must be said now: nudge the next decisions toward speaking.
+                std::string body = note;
+                if (body.rfind("SPEAK:", 0) == 0) {
+                    body = body.substr(6);
+                    ctx_omni->speak_nudge_units.store(2);
+                }
                 const std::string framed =
-                    "<|im_start|>system\n" + note + "<|im_end|>\n";
+                    "<|im_start|>system\n" + body + "<|im_end|>\n";
                 const int before = ctx_omni->n_past;
                 eval_string(ctx_omni, params, framed.c_str(), params->n_batch, &ctx_omni->n_past, false);
                 print_with_timestamp("Duplex inject: %d tokens, n_past %d->%d: %.80s\n",
@@ -10368,8 +10379,14 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
 
         // ---- Phase 2: decode ----
         if (!ctx_omni->break_event.load()) {
+            const int nudge_before = ctx_omni->speak_nudge_units.load();
             bool ok = duplex_do_decode(ctx_omni, params,
                                        decode_req->debug_dir, decode_req->round_idx);
+            // Spend one nudge per unit; stop nudging as soon as the model starts speaking.
+            if (nudge_before > 0) {
+                ctx_omni->speak_nudge_units.store(
+                    ctx_omni->slide_last_was_listen.load() ? nudge_before - 1 : 0);
+            }
             decode_req->ok.store(ok);
         } else {
             decode_req->ok.store(false);

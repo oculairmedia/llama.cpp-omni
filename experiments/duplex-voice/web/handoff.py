@@ -29,7 +29,8 @@ STT_URL = os.environ.get("VOICE_STT_URL", "http://127.0.0.1:8882/v1/audio/transc
 ROUTER_MODEL = os.environ.get("VOICE_ROUTER_MODEL", "claude-haiku-5-5")
 SR = 16000
 SPEECH_RMS = 0.004        # frame energy treated as speech (post-AGC browser audio)
-END_SILENCE_S = 0.9       # trailing quiet that ends an utterance
+END_SILENCE_S = 0.6       # trailing quiet that ends an utterance (was 0.9; Tyger will replace this)
+LOOKUP_THRESHOLD = 0.7    # Jev needs_lookup above this hands off to the agent
 MIN_SPEECH_S = 0.5        # ignore blips shorter than this
 MAX_UTTER_S = 20.0
 
@@ -135,32 +136,40 @@ class Handoff:
             await self.notify({"type": "handoff.heard", "text": text})
             # Fast path: everyday device actions (alarm/timer/reminder/cancel) decided by Jev in
             # ~150 ms and executed on the page. No agent, no generation.
-            if self.actions_enabled:
-                try:
-                    act = await actions.decide(text, self.session)
-                except Exception as e:  # a failed call is an error, not "not an action"
-                    await self.notify({"type": "action.error", "error": f"{type(e).__name__}: {e}"[:200]})
-                    act = None
-                if act and act.kind != "none":
-                    await self.notify({**actions.to_event(act), "text": text,
-                                       "seconds": round(time.monotonic() - t0, 2)})
-                    await self.inject(
-                        "The assistant just did this for the user: " + act.say +
-                        " Confirm it to the user in English in one short sentence, using these exact "
-                        "times and numbers. Do not add anything else.")
-                    return
-            decision = await self._route(text)
-            if not decision.get("handoff"):
+            # One Jev request (~150-250 ms) decides both: a quick device action, or whether the
+            # agent must look something up. The old Haiku router took ~1 s, so the voice had
+            # already improvised an answer before the "checking" note reached it.
+            try:
+                act = await actions.decide(text, self.session)
+            except Exception as e:  # a failed call is an error, not "not an action"
+                await self.notify({"type": "action.error", "error": f"{type(e).__name__}: {e}"[:200]})
+                act = None
+            if act and act.kind != "none" and self.actions_enabled:
+                await self.notify({**actions.to_event(act), "text": text,
+                                   "seconds": round(time.monotonic() - t0, 2)})
+                await self.inject(
+                    "SPEAK:DONE FOR THE USER: " + act.say +
+                    " Confirm it in one short English sentence with these exact times and numbers.")
+                return
+            # Jev unavailable -> fall back to the LLM router so handoff still works.
+            if act is None:
+                decision = await self._route(text)
+                wants = bool(decision.get("handoff"))
+            else:
+                wants = act.needs_lookup >= LOOKUP_THRESHOLD
+                decision = {"task": text}
+            if not wants:
                 await self.notify({"type": "handoff.skip", "text": text,
                                    "seconds": round(time.monotonic() - t0, 2)})
                 return
+            # Hand the worker the user's own words; it is a capable model and needs no rewrite.
             task = str(decision.get("task") or text)[:300]
             await self.notify({"type": "handoff.start", "task": task,
                                "seconds": round(time.monotonic() - t0, 2)})
             await self.inject(
-                "A background agent is now working on the user's request: " + task +
-                ". Reply in English only. If you have not answered yet, briefly tell the user you are checking on it. "
-                "Do not guess the answer.")
+                "CHECKING NOW: your helper is looking up: " + task +
+                ". Say one short line that you're checking, then STOP. Do not answer it yourself "
+                "and do not say you can't find it.")
             result = await voice_worker.run(task)
             elapsed = round(time.monotonic() - t0, 2)
             if result.get("ok"):
@@ -168,15 +177,15 @@ class Handoff:
                                    "answer": result["answer"], "tools": result.get("tools", []),
                                    "seconds": elapsed})
                 await self.inject(
-                    "The background agent finished. Its answer to the user's request ('" + task +
-                    "') is: " + result["answer"] +
-                    " Tell the user this answer now in English, naturally, in one or two sentences.")
+                    "SPEAK:HELPER ANSWER for '" + task + "': " + result["answer"] +
+                    " Tell the user this now in one or two English sentences. Lead with the answer. "
+                    "If you said anything earlier that disagrees, this answer replaces it.")
             else:
                 await self.notify({"type": "handoff.error", "task": task,
                                    "error": result.get("error", "no answer"), "seconds": elapsed})
                 await self.inject(
-                    "The background agent could not complete the user's request ('" + task +
-                    "'). Briefly tell the user in English that you couldn't find that out.")
+                    "SPEAK:HELPER FAILED for '" + task + "'. Tell the user in one short English sentence "
+                    "that you couldn't get that right now.")
         except asyncio.CancelledError:
             raise
         except Exception as e:  # never let a handoff failure break the call

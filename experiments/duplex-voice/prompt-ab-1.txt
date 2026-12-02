@@ -1,0 +1,12 @@
+AB baseline en_weather contradiction=False relayed=True start_t= 3.94 | pre: Let me check that for you. Okay, checking now. | post: No, it looks dry. The Bureau of Meteorology's forecast for Melbourne on Thursday, December
+AB baseline en_time contradiction=False relayed=True start_t= 2.46 | pre: I can check the time for you. Just give me a second to look it up. | post: It's 11:42 AM on Wednesday, December 2, in Toronto.
+AB baseline en_weather contradiction=False relayed=True start_t= 3.48 | pre: Let me check that for you. | post: It looks like showers are possible tomorrow in parts of Melbourne. You should check the fu
+AB baseline en_time contradiction=False relayed=True start_t= 2.42 | pre: I'll check the time right now. Okay, checking the time for you. | post: It's 11:42 AM right now in Toronto.
+AB baseline en_weather contradiction=False relayed=True start_t= 3.51 | pre: Let me check that for you. I'm looking up the weather forecast for Melbourne tomorrow right now. | post: No, it looks like it won't rain in Melbourne tomorrow. The forecast shows mostly sunny ski
+AB baseline en_time contradiction=False relayed=True start_t= 2.41 | pre: Let me check that for you. Okay, I'm checking the current time right now for you. | post: It's 11:43 AM on Wednesday, December 2nd in Toronto.
+AB structured en_weather contradiction=False relayed=True start_t= 3.45 | pre: Checking now. | post: No, it's not expected to rain in Melbourne tomorrow.
+AB structured en_time contradiction=False relayed=True start_t= 2.52 | pre: Let me check. | post: It's 11:44 AM on Wednesday, December 2nd in Toronto.
+AB structured en_weather contradiction=False relayed=True start_t= 3.54 | pre: Let me check. | post: I checked the weather and it looks like there's only a small chance of rain tomorrow in Me
+AB structured en_time contradiction=False relayed=True start_t= 2.43 | pre: Let me check. | post: It's 11:44 AM on Wednesday, December 2nd.
+AB structured en_weather contradiction=False relayed=True start_t= 3.55 | pre: Let me check. | post: The closest result is a Bureau of Meteorology forecast for South Melbourne that mentions a
+AB structured en_time contradiction=False relayed=False start_t= 2.47 | pre: Let me check. One sec. Checking now. | post: 

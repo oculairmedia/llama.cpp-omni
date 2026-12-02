@@ -14,14 +14,8 @@ UPSTREAM_DIR = Path("/opt/stacks/minicpm-duplex-poc/browser-demo/static/duplex/l
 HTML_PATH = Path(__file__).with_name("index.html")
 BACKEND_WS = "http://127.0.0.1:19060/backend"
 BACKEND_HEALTH = "http://127.0.0.1:19060/health"
-HANDOFF_PROMPT = (
-    "You are a friendly, relaxed person chatting on a live voice call. Talk casually and warmly, "
-    "like a real person, using contractions. Keep every reply to one or two short sentences, then "
-    "stop and let the other person talk. Always speak English. You can't see the time, date, "
-    "weather, news, or prices yourself, but a background helper looks those up for you: if asked, "
-    "say you'll check, then wait for its answer instead of guessing. Never make up facts, numbers, "
-    "or names."
-)
+import prompts  # noqa: E402
+HANDOFF_PROMPT = prompts.PROMPTS[prompts.DEFAULT]
 
 
 async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
@@ -70,7 +64,12 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                                     handoff.actions_enabled = bool(cfg.pop("actions"))
                                 # With handoff on, the voice must defer lookups instead of refusing
                                 # them; supply that prompt when the client sends none.
-                                if handoff.enabled and not (payload.get("system_prompt") or "").strip():
+                                # "prompt_variant" picks a named prompt for A/B tests; otherwise the
+                                # default handoff prompt fills an empty client prompt.
+                                variant = cfg.pop("prompt_variant", None)
+                                if variant in prompts.PROMPTS:
+                                    payload["system_prompt"] = prompts.PROMPTS[variant]
+                                elif handoff.enabled and not (payload.get("system_prompt") or "").strip():
                                     payload["system_prompt"] = HANDOFF_PROMPT
                                 msg_data = json.dumps(m)
                             else:

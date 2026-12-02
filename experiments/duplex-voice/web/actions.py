@@ -62,6 +62,14 @@ QUESTIONS = {
         "type": "noul",
         "instructions": "Does the user want this to repeat every weekday?",
     },
+    # Router for the agent handoff, asked in the same request (speculative fan-out).
+    "needs_lookup": {
+        "type": "noul",
+        "instructions": "To answer the user well, would an assistant need to look something up: the current "
+                        "time or date, live or recent information like weather, news, scores, or prices, or a web search?",
+        "criteria": {"true": "Answering needs the clock, live data, recent events, or searching the web",
+                     "false": "Small talk, opinions, jokes, or stable general knowledge anyone could answer from memory"},
+    },
     "cancel_kind": {
         "type": "choice",
         "instructions": "Which kind of item does the user want to cancel?",
@@ -143,6 +151,7 @@ class Action:
     seconds: int | None = None
     recurs: str | None = None      # "weekdays" or None
     cancel_kind: str | None = None
+    needs_lookup: float = 0.0      # Jev probability the request needs the background agent
     say: str = ""                  # confirmation, filled from parsed values
     debug: dict = field(default_factory=dict)
 
@@ -197,13 +206,15 @@ async def decide(utterance: str, session: ClientSession | None = None) -> Action
     a = data["answers"]
     intent = a["intent"]["choice"]
     p_action = a["is_device_action"]["noul"]
+    p_lookup = a["needs_lookup"]["noul"]
     dbg = {"intent": intent, "p_intent": round(max(a["intent"]["probabilities"].values()), 3),
-           "p_action": round(p_action, 3), "ms": int((time.monotonic() - started) * 1000)}
+           "p_action": round(p_action, 3), "p_lookup": round(p_lookup, 3),
+           "ms": int((time.monotonic() - started) * 1000)}
     now = datetime.now(TZ)
 
     # Truth table. The Noul guards the Choice; the band between thresholds is "not sure" -> none.
     if intent == "other" or p_action < 0.7:
-        return Action("none", debug=dbg)
+        return Action("none", needs_lookup=p_lookup, debug=dbg)
 
     if intent == "cancel":
         kind = a["cancel_kind"]["choice"]

@@ -23,10 +23,13 @@ API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 SYSTEM = (
     "You are the background worker behind a live voice assistant. A small on-device voice model "
-    "talks to the user; when it needs real work done it hands you the request as one line. "
-    "Use your tools when they help. Reply with the answer ONLY: one or two short plain sentences "
-    "that will be read aloud. No markdown, lists, URLs, or preamble. Never invent facts; if you "
-    "cannot find out, say so in one sentence."
+    "talks to the user; when it needs real work done it hands you the user's words.\n"
+    "- Use your tools. Search again with a better query if the first results are thin.\n"
+    "- Reply with the answer ONLY: one or two short plain sentences that will be read aloud.\n"
+    "- LEAD WITH THE ANSWER. Give your best answer from what you found, with the source if it helps "
+    "(\"the Bureau of Meteorology says...\"). Do not open with what you could not confirm.\n"
+    "- Only if you truly found nothing relevant, say so in one sentence.\n"
+    "- No markdown, lists, URLs, or preamble. Never invent facts or numbers."
 )
 
 TOOLS = [
@@ -68,7 +71,11 @@ HANDLERS = {"current_time": _current_time, "web_search": _web_search}
 async def run(request: str, max_steps: int = 4, timeout_s: float = 45.0) -> dict:
     """Answer one handed-off request. Returns {ok, answer, tools, seconds}."""
     started = time.monotonic()
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": request}]
+    # State the date up front: "tomorrow" in a search snippet is relative to when it was written,
+    # so the worker must resolve days itself rather than copy a snippet's weekday.
+    today = datetime.now(ZoneInfo(TZ)).strftime("%A %B %d %Y, %I:%M %p")
+    system = SYSTEM + f"\n- Right now it is {today} ({TZ}). Resolve 'today' and 'tomorrow' from this date."
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": request}]
     used = []
     headers = {"Content-Type": "application/json"}
     if API_KEY:

@@ -25,6 +25,7 @@ async def main():
     ap.add_argument("--listen", type=float, default=25.0, help="seconds of silence after the question")
     ap.add_argument("--expect", default="", help="comma words; any must appear in post-result speech")
     ap.add_argument("--voice", default="default")
+    ap.add_argument("--prompt-variant", default="")
     a = ap.parse_args()
     pcm = load(a.wav)
     events, pre, post, audio_post = [], [], [], 0
@@ -33,7 +34,8 @@ async def main():
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as s:
         async with s.ws_connect(a.url, max_msg_size=0) as ws:
             await ws.send_json({"type": "session.init", "payload": {"mode": "full_duplex", "config": {
-                "listen_prob_scale": 0.5, "force_listen_count": 2, "voice_preset": a.voice, "handoff": True}}})
+                "listen_prob_scale": 0.5, "force_listen_count": 1, "voice_preset": a.voice, "handoff": True,
+                **({"prompt_variant": a.prompt_variant} if a.prompt_variant else {})}}})
             while True:
                 m = await ws.receive(timeout=180)
                 if m.type != aiohttp.WSMsgType.TEXT:
@@ -64,12 +66,12 @@ async def main():
             task = asyncio.create_task(reader())
             stream = np.concatenate([pcm, np.zeros(int(16000 * a.listen), dtype=np.float32)])
             start = time.monotonic()
-            for i, off in enumerate(range(0, len(stream), 8000)):
-                fr = stream[off:off + 8000]
-                fr = np.pad(fr, (0, 8000 - len(fr)))
+            for i, off in enumerate(range(0, len(stream), 16000)):
+                fr = stream[off:off + 16000]
+                fr = np.pad(fr, (0, 16000 - len(fr)))
                 await ws.send_json({"type": "input.append",
                                     "input": {"audio_base64": base64.b64encode(fr.tobytes()).decode()}})
-                await asyncio.sleep(max(0, start + (i + 1) * 0.5 - time.monotonic()))
+                await asyncio.sleep(max(0, start + (i + 1) * 1.0 - time.monotonic()))
                 if result_at and time.monotonic() - result_at > 8:
                     break
             task.cancel()

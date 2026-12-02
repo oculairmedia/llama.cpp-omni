@@ -453,6 +453,9 @@ struct omni_context {
     // next decode so the model can relay them in its next turn.
     std::mutex injected_text_mtx;
     std::vector<std::string> injected_text_queue;
+    // Decode units left in which <|listen|> is strongly discouraged, so a just-injected answer
+    // is actually spoken instead of the model choosing to keep listening. Set per injection.
+    std::atomic<int> speak_nudge_units{0};
     
     // 🔧 [Python Token2Wav] 使用 Python stepaudio2 库实现的 Token2Wav
     // 设置为 true 时使用 Python 实现（精度更高），false 时使用 C++ 实现

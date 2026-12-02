@@ -1,0 +1,8 @@
+AB structured en_weather contradiction=False relayed=True start_t= 3.52 | pre: Let me check. I'll let you know in a second. Checking now. | post: Tomorrow looks dry, but it's best to check the Bureau of Meteorology before heading out.
+AB structured en_time contradiction=False relayed=True start_t= 2.44 | pre: Let me check. | post: It's 11:48 AM on Wednesday, December 2nd in Toronto.
+AB structured en_weather contradiction=False relayed=True start_t= 3.43 | pre:  | post: It looks like it will be sunny tomorrow in Melbourneaccording to the BBC Weather forecast.
+AB structured en_time contradiction=False relayed=True start_t= 2.47 | pre: Let me check. | post: It's 11:49 AM on Wednesday, December 2nd in Toronto.
+AB structured en_weather contradiction=False relayed=True start_t= 3.5 | pre: Let me check. | post: I couldn't find a reliable rain forecast for Melbourne tomorrow. The Bureau of Meteorology
+AB structured en_time contradiction=False relayed=True start_t= 2.47 | pre: Let me check. | post: It's 11:50 AM on Wednesday, December 2, in Toronto.
+AB structured en_weather contradiction=False relayed=True start_t= 3.52 | pre: One sec, I'll look that up for you. Checking now. | post: Tomorrow's forecast for Melbourne says partly cloudy skies with about a 30% chance of rain
+AB structured en_time contradiction=False relayed=True start_t= 2.45 | pre: Let me check. | post: It's 11:50 AM on Wednesday, December 2nd in Toronto.
