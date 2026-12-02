@@ -22,6 +22,12 @@
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; background: #262626; color: #cbd5e1; }
   .badge.listen { background: #1e3a5f; color: #93c5fd; }
   .badge.speak { background: #14532d; color: #86efac; }
+  #actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  #actions .act { background: #0f172a; border: 1px solid #334155; border-radius: 999px; padding: 3px 4px 3px 10px; font-size: 0.85rem; display: inline-flex; align-items: center; gap: 6px; }
+  #actions .act.ringing { border-color: #f59e0b; background: #422006; animation: pulse 1s infinite; }
+  #actions .act button { padding: 1px 8px; font-size: 0.75rem; }
+  @keyframes pulse { 50% { opacity: .55; } }
+  #agent .action .k { color: #c4b5fd; }
   #agent { background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; font-size: 0.9rem; line-height: 1.45; max-height: 30vh; overflow-y: auto; }
   #agent .row-ev { margin: 2px 0; }
   #agent .k { display: inline-block; min-width: 70px; font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: .03em; }
@@ -35,7 +41,7 @@
 </head>
 <body>
 <h1>MiniCPM-o 4.5 C++ CUDA Full-Duplex (F16 + Silero VAD)</h1>
-<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: hotword-1</small></p>
+<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: actions-1</small></p>
 <div class="row">
   <button id="start">Start Mic</button>
   <button id="stop" class="stop" disabled>Stop</button>
@@ -112,6 +118,7 @@
 </div>
 <div class="row">
   <label title="Transcribe your turns and hand real work (time, weather, lookups) to a background agent; its answer is fed back into the voice"><input type="checkbox" id="handoff" checked> Agent handoff</label>
+  <label title="Alarms, timers, reminders decided by Jev in ~150 ms and run on this page, no agent"><input type="checkbox" id="actions-on" checked> Quick actions</label>
 </div>
 <div class="row" id="wake-row" title="Wake word runs locally in the browser; nothing is sent to the server until it fires. All settings apply live.">
   <label><input type="checkbox" id="wake-on"> Hotword</label>
@@ -135,6 +142,7 @@
   <label><input type="checkbox" id="wake-chime" checked> Chime</label>
   <span class="meta2" id="wake-score">score —</span>
 </div>
+<div id="actions"></div>
 <div id="agent"><span class="meta2">Agent activity appears here: what it heard, what it handed off, and the answer.</span></div>
 <div id="log"></div>
 
@@ -210,7 +218,9 @@ let agentCleared = false;
 function addAgentEvent(e) {
   const labels = { 'handoff.heard': ['heard', 'Heard'], 'handoff.skip': ['skip', 'No tool'],
                    'handoff.start': ['start', 'Working'], 'handoff.result': ['result', 'Answer'],
-                   'handoff.error': ['error', 'Failed'], 'handoff.config': ['skip', 'Handoff'] };
+                   'handoff.error': ['error', 'Failed'], 'handoff.config': ['skip', 'Handoff'],
+                   'action.set': ['action', 'Action'], 'action.cancel': ['action', 'Cancel'],
+                   'action.fired': ['result', 'Ringing'], 'action.error': ['error', 'Action failed'] };
   const [cls, label] = labels[e.type] || ['skip', e.type];
   let body = '';
   if (e.type === 'handoff.heard') body = `"${e.text}"`;
@@ -218,7 +228,10 @@ function addAgentEvent(e) {
   else if (e.type === 'handoff.start') body = e.task;
   else if (e.type === 'handoff.result') body = e.answer;
   else if (e.type === 'handoff.error') body = e.error || 'error';
-  else if (e.type === 'handoff.config') body = e.enabled ? 'on' : 'off';
+  else if (e.type === 'handoff.config') body = `agent ${e.enabled ? 'on' : 'off'} · actions ${e.actions ? 'on' : 'off'}`;
+  else if (e.type === 'action.set' || e.type === 'action.cancel') body = e.say;
+  else if (e.type === 'action.fired') body = e.kind === 'reminder' ? e.label : e.kind;
+  else if (e.type === 'action.error') body = e.error;
   if (!agentCleared) { agentEl.textContent = ''; agentCleared = true; }
   const row = document.createElement('div');
   row.className = 'row-ev ' + cls;
@@ -233,6 +246,91 @@ function addAgentEvent(e) {
   agentEl.append(row);
   agentEl.scrollTop = agentEl.scrollHeight;
 }
+// ---- Quick actions: alarms / timers / reminders, persisted in localStorage ----
+const actionsEl = document.getElementById('actions');
+const actionsChk = document.getElementById('actions-on');
+const ACT_KEY = 'duplex.actions.v1';
+let scheduled = JSON.parse(localStorage.getItem(ACT_KEY) || '[]');
+const saveActs = () => localStorage.setItem(ACT_KEY, JSON.stringify(scheduled));
+function fmtWhen(a) {
+  const left = Math.max(0, Math.round((a.fire_at * 1000 - Date.now()) / 1000));
+  if (a.kind === 'timer' || left < 3600) {
+    const m = Math.floor(left / 60), s = left % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+  return new Date(a.fire_at * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    + (a.recurs ? ' weekdays' : '');
+}
+function renderActs() {
+  actionsEl.textContent = '';
+  for (const a of scheduled) {
+    const el = document.createElement('span');
+    el.className = 'act' + (a.ringing ? ' ringing' : '');
+    const icon = a.kind === 'alarm' ? '⏰' : a.kind === 'timer' ? '⏱' : '🔔';
+    el.textContent = `${icon} ${a.kind === 'reminder' ? a.label + ' · ' : ''}${a.ringing ? 'now' : fmtWhen(a)}`;
+    const b = document.createElement('button');
+    b.textContent = a.ringing ? 'dismiss' : '✕';
+    b.onclick = () => { dismissAct(a.id); };
+    el.append(b);
+    actionsEl.append(el);
+  }
+}
+let ringOsc = null;
+function ringTone(on) {
+  if (on && !ringOsc) {
+    try {
+      const ctx = player.ctx || new AudioContext();
+      const o = ctx.createOscillator(), g = ctx.createGain(), lfo = ctx.createOscillator(), lg = ctx.createGain();
+      o.frequency.value = 880; lfo.frequency.value = 3; lg.gain.value = 0.12;
+      lfo.connect(lg); lg.connect(g.gain); g.gain.value = 0.12;
+      o.connect(g); g.connect(ctx.destination); o.start(); lfo.start();
+      ringOsc = { o, lfo };
+    } catch {}
+  } else if (!on && ringOsc) { try { ringOsc.o.stop(); ringOsc.lfo.stop(); } catch {} ringOsc = null; }
+}
+function dismissAct(id) {
+  const a = scheduled.find(x => x.id === id);
+  if (a && a.recurs && a.ringing) {
+    // Weekday alarm: roll to the next weekday instead of deleting.
+    let t = new Date(a.fire_at * 1000);
+    do { t.setDate(t.getDate() + 1); } while (t.getDay() === 0 || t.getDay() === 6);
+    a.fire_at = t.getTime() / 1000; a.ringing = false;
+  } else {
+    scheduled = scheduled.filter(x => x.id !== id);
+  }
+  if (!scheduled.some(x => x.ringing)) ringTone(false);
+  saveActs(); renderActs();
+}
+function addAct(e) {
+  scheduled.push({ id: crypto.randomUUID(), kind: e.kind, label: e.label, fire_at: e.fire_at,
+                   recurs: e.recurs, ringing: false });
+  saveActs(); renderActs();
+}
+function cancelActs(kind) {
+  scheduled = kind === 'all' ? [] : scheduled.filter(x => x.kind !== kind);
+  if (!scheduled.some(x => x.ringing)) ringTone(false);
+  saveActs(); renderActs();
+}
+setInterval(() => {
+  let changed = false;
+  for (const a of scheduled) {
+    if (!a.ringing && a.fire_at * 1000 <= Date.now()) {
+      a.ringing = true; changed = true;
+      addAgentEvent({ type: 'action.fired', kind: a.kind, label: a.label });
+      if ('Notification' in window && Notification.permission === 'granted') {
+        new Notification(a.kind === 'reminder' ? `Reminder: ${a.label}` : `${a.kind[0].toUpperCase()}${a.kind.slice(1)} done`);
+      }
+    }
+  }
+  if (scheduled.some(x => x.ringing)) ringTone(true);
+  if (changed) saveActs();
+  renderActs();
+}, 1000);
+renderActs();
+actionsChk.onchange = () => {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'handoff.config', actions: actionsChk.checked }));
+};
+
 handoffChk.onchange = () => {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'handoff.config', enabled: handoffChk.checked }));
 };
@@ -381,6 +479,8 @@ function stop(reason) {
 stopBtn.onclick = () => stop('Stopped.');
 
 startBtn.onclick = async () => {
+  // Ask once, from a user gesture, so alarms can notify when the tab is in the background.
+  if ('Notification' in window && Notification.permission === 'default') { try { Notification.requestPermission(); } catch {} }
   startBtn.disabled = true;
   scaleSel.disabled = true;
   voiceSel.disabled = true;
@@ -423,6 +523,7 @@ startBtn.onclick = async () => {
           temperature: parseFloat(llmTempSel.value),
           voice_preset: voicePreset,
           handoff: handoffChk.checked,
+          actions: actionsChk.checked,
           ...(voicePreset === 'default' ? {} : { flow_steps: 8, flow_temperature: 0.72 })
         }
       };
@@ -447,6 +548,12 @@ startBtn.onclick = async () => {
                             statusEl.textContent = 'Wake word failed to load; mic is always on.'; });
         } else { awake = true; }
       } else if (e.type && e.type.startsWith('handoff.')) {
+        addAgentEvent(e);
+      } else if (e.type === 'action.set') {
+        addAct(e); addAgentEvent(e);
+      } else if (e.type === 'action.cancel') {
+        cancelActs(e.cancel_kind || 'all'); addAgentEvent(e);
+      } else if (e.type === 'action.error') {
         addAgentEvent(e);
       } else if (e.type === 'input.text.ack') {
         // server confirmed an injected note; nothing to show

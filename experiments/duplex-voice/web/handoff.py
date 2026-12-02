@@ -22,6 +22,7 @@ import wave
 import numpy as np
 from aiohttp import ClientSession, ClientTimeout, FormData
 
+import actions
 import voice_worker
 
 STT_URL = os.environ.get("VOICE_STT_URL", "http://127.0.0.1:8882/v1/audio/transcriptions")
@@ -55,6 +56,7 @@ class Handoff:
         self.notify = notify          # async (dict) -> None : send event to browser
         self.inject = inject          # async (str) -> None  : send input.text to voice server
         self.enabled = True
+        self.actions_enabled = True
         self.buf = []
         self.speech_s = 0.0
         self.silence_s = 0.0
@@ -131,6 +133,22 @@ class Handoff:
             if not text:
                 return
             await self.notify({"type": "handoff.heard", "text": text})
+            # Fast path: everyday device actions (alarm/timer/reminder/cancel) decided by Jev in
+            # ~150 ms and executed on the page. No agent, no generation.
+            if self.actions_enabled:
+                try:
+                    act = await actions.decide(text, self.session)
+                except Exception as e:  # a failed call is an error, not "not an action"
+                    await self.notify({"type": "action.error", "error": f"{type(e).__name__}: {e}"[:200]})
+                    act = None
+                if act and act.kind != "none":
+                    await self.notify({**actions.to_event(act), "text": text,
+                                       "seconds": round(time.monotonic() - t0, 2)})
+                    await self.inject(
+                        "The assistant just did this for the user: " + act.say +
+                        " Confirm it to the user in English in one short sentence, using these exact "
+                        "times and numbers. Do not add anything else.")
+                    return
             decision = await self._route(text)
             if not decision.get("handoff"):
                 await self.notify({"type": "handoff.skip", "text": text,

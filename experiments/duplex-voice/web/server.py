@@ -54,14 +54,20 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                             t = m.get("type")
                             # Proxy-only control: toggle agent handoff for this session.
                             if t == "handoff.config":
-                                handoff.enabled = bool(m.get("enabled", True))
-                                await to_browser({"type": "handoff.config", "enabled": handoff.enabled})
+                                if "enabled" in m:
+                                    handoff.enabled = bool(m["enabled"])
+                                if "actions" in m:
+                                    handoff.actions_enabled = bool(m["actions"])
+                                await to_browser({"type": "handoff.config", "enabled": handoff.enabled,
+                                                  "actions": handoff.actions_enabled})
                                 continue
                             if t == "session.init":
                                 payload = m.setdefault("payload", {})
                                 cfg = payload.get("config") or {}
                                 if "handoff" in cfg:
                                     handoff.enabled = bool(cfg.pop("handoff"))
+                                if "actions" in cfg:
+                                    handoff.actions_enabled = bool(cfg.pop("actions"))
                                 # With handoff on, the voice must defer lookups instead of refusing
                                 # them; supply that prompt when the client sends none.
                                 if handoff.enabled and not (payload.get("system_prompt") or "").strip():

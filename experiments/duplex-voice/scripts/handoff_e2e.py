@@ -52,9 +52,9 @@ async def main():
                     e = json.loads(m.data)
                     now = round(time.monotonic() - t0, 2)
                     t = e.get("type", "")
-                    if t.startswith("handoff."):
+                    if t.startswith("handoff.") or t.startswith("action."):
                         events.append({"t": now, **{k: v for k, v in e.items() if k != "type"}, "type": t})
-                        if t in ("handoff.result", "handoff.error"):
+                        if t in ("handoff.result", "handoff.error", "action.set", "action.cancel"):
                             result_at = time.monotonic()
                     elif e.get("kind") == "text" and e.get("text"):
                         (post if result_at else pre).append(e["text"])
@@ -74,7 +74,7 @@ async def main():
                     break
             task.cancel()
     said_post = "".join(post).strip()
-    answered = any(e["type"] == "handoff.result" for e in events)
+    answered = any(e["type"] in ("handoff.result", "action.set", "action.cancel") for e in events)
     spoke = bool(said_post) or audio_post > 24000
     hit = (not a.expect) or any(w.lower() in said_post.lower() for w in a.expect.split(","))
     print(json.dumps({"events": events, "said_before": "".join(pre).strip()[:300],
