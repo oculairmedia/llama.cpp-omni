@@ -60,6 +60,13 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                         if isinstance(m, dict):
                             t = m.get("type")
                             # Proxy-only control: toggle agent handoff for this session.
+                            if t == "tyger.config":
+                                # Live tuning from the page: thresholds and the backchannel switch.
+                                if "backchannels" in m:
+                                    handoff.backchannels_enabled = bool(m["backchannels"])
+                                await handoff.configure_tyger(**{k: v for k, v in m.items()
+                                                                 if k.endswith(("_thr", "_deb"))})
+                                continue
                             if t == "handoff.config":
                                 if "enabled" in m:
                                     handoff.enabled = bool(m["enabled"])
@@ -77,9 +84,14 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                                     handoff.actions_enabled = bool(cfg.pop("actions"))
                                 if "tyger" in cfg:
                                     handoff.tyger_enabled = bool(cfg.pop("tyger"))
+                                if "backchannels" in cfg:
+                                    handoff.backchannels_enabled = bool(cfg.pop("backchannels"))
+                                bc_cfg = cfg.pop("tyger_thresholds", None)
                                 if not started:
                                     started = True
                                     await handoff.start()
+                                    if bc_cfg:
+                                        await handoff.configure_tyger(**bc_cfg)
                                 # With handoff on, the voice must defer lookups instead of refusing
                                 # them; supply that prompt when the client sends none.
                                 # "prompt_variant" picks a named prompt for A/B tests; otherwise the
@@ -93,7 +105,10 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                             else:
                                 msg_data = msg.data
                             if t == "input.append":
-                                b64 = (m.get("input") or {}).get("audio_base64")
+                                # Tyger gets the ungated mic when the page sends it; the model gets
+                                # the gated stream. The proxy strips the raw copy before forwarding.
+                                b64 = m.pop("raw_audio_base64", None) or (m.get("input") or {}).get("audio_base64")
+                                msg_data = json.dumps(m)
                                 if b64:
                                     try:
                                         handoff.feed(np.frombuffer(base64.b64decode(b64), dtype="<f4"))
@@ -116,8 +131,10 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
                                 ev = json.loads(msg.data)
                                 kind = ev.get("kind")
                                 if kind == "audio" and ev.get("audio"):
+                                    pcm = np.frombuffer(base64.b64decode(ev["audio"]), dtype="<f4")
+                                    handoff.add_playback(pcm.size / 24000)
                                     handoff.set_speaking(True)
-                                    handoff.feed_agent(np.frombuffer(base64.b64decode(ev["audio"]), dtype="<f4"))
+                                    handoff.feed_agent(pcm)
                                 elif kind == "listen":
                                     handoff.set_speaking(False)
                                     if said_buf:

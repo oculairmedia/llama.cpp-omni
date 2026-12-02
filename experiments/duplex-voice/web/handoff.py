@@ -80,7 +80,10 @@ class Handoff:
         self.tyger = None             # Tyger turn-taking socket, when available
         self.tyger_task = None
         self.tyger_enabled = True
+        self.backchannels_enabled = True
         self.speaking = False
+        self._speak_until = 0.0
+        self._mode_task = None
         self.last_frame = None
         self.on_barge = None          # async () -> None : stop the voice when the user cuts in
 
@@ -103,6 +106,11 @@ class Handoff:
                 await self.notify({"type": "handoff.turns", "engine": "energy",
                                    "why": f"tyger unavailable: {type(e).__name__}"})
 
+    async def configure_tyger(self, **thresholds):
+        """Live Tyger thresholds (bc_thr, ep_thr, barge_thr, *_deb) from the page."""
+        if thresholds:
+            await self._tyger_send({"type": "config", **thresholds})
+
     async def _tyger_send(self, msg: dict):
         if self.tyger is not None and not self.tyger.closed:
             try:
@@ -117,6 +125,37 @@ class Handoff:
             asyncio.ensure_future(self._tyger_send({"type": "agent", "pcm_b64": b64, "sr": 24000}))
 
     def set_speaking(self, speaking: bool):
+        """The voice's "listen" signal arrives as soon as the model stops generating, but the page is
+        still playing queued audio for seconds after. Tyger must stay in speaking mode until that
+        audio has actually played, or a barge-in during the tail of a reply is never seen."""
+        now = time.monotonic()
+        if speaking:
+            self._speak_until = max(self._speak_until, now)
+            self._apply_mode(True)
+        else:
+            # Leave speaking mode only once the audio already sent to the page has had time to play.
+            delay = max(0.0, self._speak_until - now) + 0.3
+            if self._mode_task:
+                self._mode_task.cancel()
+            self._mode_task = asyncio.ensure_future(self._listen_after(delay))
+
+    def add_playback(self, seconds: float):
+        """Extend the playback horizon by a chunk's duration (audio is queued back to back)."""
+        now = time.monotonic()
+        self._speak_until = max(self._speak_until, now) + seconds
+
+    async def _listen_after(self, delay: float):
+        await asyncio.sleep(delay)
+        if time.monotonic() >= self._speak_until:
+            self._apply_mode(False)
+
+    def stop_playback(self):
+        """Barge-in: the page dropped its queue, so playback is over now."""
+        self._speak_until = time.monotonic()
+        asyncio.ensure_future(self._tyger_send({"type": "flush"}))
+        self._apply_mode(False)
+
+    def _apply_mode(self, speaking: bool):
         if speaking != self.speaking:
             self.speaking = speaking
             asyncio.ensure_future(self._tyger_send({"type": "mode", "mode": "speaking" if speaking else "listen"}))
@@ -131,11 +170,19 @@ class Handoff:
                 if t == "endpoint" and self.enabled:
                     task = asyncio.create_task(self._handle(text=ev.get("text", "")))
                     self.busy.add(task); task.add_done_callback(self.busy.discard)
-                elif t == "barge":
+                elif t == "barge" and self.speaking:      # one barge per reply; ignore repeats
                     await self.notify({"type": "handoff.barge", "onset_s": ev.get("onset_s"),
                                        "yield_prob": ev.get("yield_prob")})
                     if self.on_barge:
                         await self.on_barge()
+                    self.stop_playback()
+                elif t == "backchannel":
+                    # Tyger: a "mm-hm" fits now and the user keeps the turn. The page plays a short
+                    # clip locally; the voice model is not involved, so it never takes the floor.
+                    if self.backchannels_enabled and not self.speaking:
+                        partial = ev.get("partial", "") or ""
+                        cat = await actions.reaction(partial, self.session)
+                        await self.notify({"type": "backchannel", "category": cat, "partial": partial})
                 elif t == "frame":
                     self.last_frame = ev
         except Exception:
@@ -160,11 +207,14 @@ class Handoff:
 
     def feed(self, pcm: np.ndarray):
         """Feed one mic chunk (float32, 16 kHz). Cuts utterances by energy."""
-        if not self.enabled or pcm.size == 0:
+        if pcm.size == 0:
             return
+        # Tyger needs the mic for barge-in and backchannels even when agent handoff is off.
         if self.tyger is not None:
             b64 = base64.b64encode(pcm.astype("<f4").tobytes()).decode()
             asyncio.ensure_future(self._tyger_send({"type": "user", "pcm_b64": b64}))
+            return
+        if not self.enabled:
             return
         dur = pcm.size / SR
         rms = float(np.sqrt(np.mean(pcm ** 2)))

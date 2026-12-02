@@ -41,7 +41,7 @@
 </head>
 <body>
 <h1>MiniCPM-o 4.5 C++ CUDA Full-Duplex (F16 + Silero VAD)</h1>
-<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: tyger-1</small></p>
+<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: reactions-1</small></p>
 <div class="row">
   <button id="start">Start Mic</button>
   <button id="stop" class="stop" disabled>Stop</button>
@@ -120,6 +120,16 @@
   <label title="Transcribe your turns and hand real work (time, weather, lookups) to a background agent; its answer is fed back into the voice"><input type="checkbox" id="handoff" checked> Agent handoff</label>
   <label title="Alarms, timers, reminders decided by Jev in ~150 ms and run on this page, no agent"><input type="checkbox" id="actions-on" checked> Quick actions</label>
   <label title="Tyger: a turn-taking model that hears your mic and the voice's playback, so it detects end of turn and real interruptions even on speakerphone. Off: a silence timer plus Fluid transcription."><input type="checkbox" id="tyger-on" checked> Tyger turns</label>
+  <label title="While you talk, play a short 'mm-hm' when Tyger says one fits. You keep the turn."><input type="checkbox" id="bc-on" checked> Mm-hm</label>
+  <label title="How readily it backchannels (Tyger's backchannel score threshold). Lower = more often.">often
+    <input type="range" id="bc-thr" min="0.2" max="0.9" step="0.05" value="0.5" style="width:80px"> rarely
+  </label>
+  <label title="How readily a cut-in stops the voice (Tyger's barge-in threshold). Lower = stops more easily, but may also stop on noise.">barge
+    <input type="range" id="barge-thr" min="0.2" max="0.9" step="0.05" value="0.35" style="width:70px">
+  </label>
+  <label title="Backchannel loudness relative to the voice">vol
+    <input type="range" id="bc-vol" min="0.1" max="1" step="0.05" value="0.55" style="width:60px">
+  </label>
 </div>
 <div class="row" id="wake-row" title="Wake word runs locally in the browser; nothing is sent to the server until it fires. All settings apply live.">
   <label><input type="checkbox" id="wake-on"> Hotword</label>
@@ -222,7 +232,8 @@ function addAgentEvent(e) {
                    'handoff.error': ['error', 'Failed'], 'handoff.config': ['skip', 'Handoff'],
                    'action.set': ['action', 'Action'], 'action.cancel': ['action', 'Cancel'],
                    'action.fired': ['result', 'Ringing'], 'action.error': ['error', 'Action failed'],
-                   'handoff.turns': ['skip', 'Turns'], 'handoff.barge': ['start', 'Interrupted'] };
+                   'handoff.turns': ['skip', 'Turns'], 'handoff.barge': ['start', 'Interrupted'],
+                   'backchannel.played': ['skip', 'Mm-hm'] };
   const [cls, label] = labels[e.type] || ['skip', e.type];
   let body = '';
   if (e.type === 'handoff.heard') body = `"${e.text}"`;
@@ -236,6 +247,7 @@ function addAgentEvent(e) {
   else if (e.type === 'action.error') body = e.error;
   else if (e.type === 'handoff.turns') body = e.engine === 'tyger' ? 'Tyger' : `energy timer${e.why ? ' (' + e.why + ')' : ''}`;
   else if (e.type === 'handoff.barge') body = `you cut in (${e.onset_s}s after you started)`;
+  else if (e.type === 'backchannel.played') body = e.word;
   if (!agentCleared) { agentEl.textContent = ''; agentCleared = true; }
   const row = document.createElement('div');
   row.className = 'row-ev ' + cls;
@@ -250,6 +262,61 @@ function addAgentEvent(e) {
   agentEl.append(row);
   agentEl.scrollTop = agentEl.scrollHeight;
 }
+// ---- Backchannels: short "mm-hm" clips in the session's voice, played locally ----
+const bcOn = document.getElementById('bc-on');
+const bcThr = document.getElementById('bc-thr');
+const bcVol = document.getElementById('bc-vol');
+let bcClips = [], bcVoice = null, bcLast = -1, bcLastAt = 0;
+async function loadBackchannels(voice) {
+  if (bcVoice === voice && bcClips.length) return;
+  bcVoice = voice; bcClips = [];
+  for (const v of [voice, 'default']) {
+    try {
+      const man = await (await fetch(`/static/backchannel/${v}/manifest.json`, { cache: 'no-store' })).json();
+      for (const m of man) {
+        if (m.seconds < 0.15 || m.seconds > 1.3) continue;      // skip failed or long renders
+        const ab = await (await fetch(`/static/backchannel/${v}/${m.file}`)).arrayBuffer();
+        bcClips.push({ word: m.word, category: m.category || 'acknowledge', pcm: new Float32Array(ab) });
+      }
+      if (bcClips.length) { console.info(`backchannels: ${bcClips.length} clips (${v})`); return; }
+    } catch {}
+  }
+}
+const bcRecent = [];
+function playBackchannel(category) {
+  if (!bcOn.checked || !bcClips.length) return;
+  const now = performance.now();
+  if (now - bcLastAt < 2500) return;                           // never more than one every 2.5 s
+  bcLastAt = now;
+  // Pick from the requested category, avoiding the last few clips so it never sounds canned.
+  let pool = bcClips.map((c, i) => i).filter(i => bcClips[i].category === category);
+  if (!pool.length) pool = bcClips.map((c, i) => i).filter(i => bcClips[i].category === 'acknowledge');
+  if (!pool.length) pool = bcClips.map((c, i) => i);
+  const fresh = pool.filter(i => !bcRecent.includes(i));
+  const choices = fresh.length ? fresh : pool;
+  const i = choices[Math.floor(Math.random() * choices.length)];
+  bcRecent.push(i); if (bcRecent.length > 4) bcRecent.shift();
+  bcLast = i;
+  try {
+    const ctx = player.ctx || new AudioContext();
+    const buf = ctx.createBuffer(1, bcClips[i].pcm.length, 24000);
+    buf.copyToChannel(bcClips[i].pcm, 0);
+    const src = ctx.createBufferSource(), g = ctx.createGain();
+    g.gain.value = parseFloat(bcVol.value);
+    src.buffer = buf; src.connect(g); g.connect(ctx.destination); src.start();
+    // Mark it as playback so the echo gate does not send it back to the model as the user.
+    playingUntil = Math.max(playingUntil, performance.now() + buf.duration * 1000 + 300);
+    addAgentEvent({ type: 'backchannel.played', word: `${bcClips[i].word} (${bcClips[i].category})` });
+  } catch (err) { console.warn('backchannel play failed', err); }
+}
+const sendTyger = () => {
+  if (ws && ws.readyState === WebSocket.OPEN)
+    ws.send(JSON.stringify({ type: 'tyger.config', backchannels: bcOn.checked, bc_thr: parseFloat(bcThr.value),
+                             barge_thr: parseFloat(document.getElementById('barge-thr').value) }));
+};
+bcOn.onchange = sendTyger; bcThr.oninput = sendTyger;
+document.getElementById('barge-thr').oninput = sendTyger;
+
 // ---- Quick actions: alarms / timers / reminders, persisted in localStorage ----
 const actionsEl = document.getElementById('actions');
 const actionsChk = document.getElementById('actions-on');
@@ -511,6 +578,7 @@ startBtn.onclick = async () => {
     setBadge('INIT');
     statusEl.textContent = `Loading voice (${voicePreset}) & initializing duplex session...`;
     const refAudioB64 = await loadVoiceRefBase64(voicePreset);
+    loadBackchannels(voicePreset);
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     ws = new WebSocket(`${proto}//${location.host}/backend`);
 
@@ -529,6 +597,9 @@ startBtn.onclick = async () => {
           handoff: handoffChk.checked,
           actions: actionsChk.checked,
           tyger: document.getElementById('tyger-on').checked,
+          backchannels: document.getElementById('bc-on').checked,
+          tyger_thresholds: { bc_thr: parseFloat(document.getElementById('bc-thr').value),
+                              barge_thr: parseFloat(document.getElementById('barge-thr').value), barge_deb: 1 },
           ...(voicePreset === 'default' ? {} : { flow_steps: 8, flow_temperature: 0.72 })
         }
       };
@@ -554,6 +625,8 @@ startBtn.onclick = async () => {
         } else { awake = true; }
       } else if (e.type && e.type.startsWith('handoff.')) {
         addAgentEvent(e);
+      } else if (e.type === 'backchannel') {
+        playBackchannel(e.category || 'acknowledge');
       } else if (e.type === 'playback.stop') {
         // Tyger barge-in: drop queued speech immediately so the user is not talked over.
         player.init();  // stops every queued source, keeps the AudioContext
@@ -688,7 +761,13 @@ startBtn.onclick = async () => {
       }
       if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512000) {
         const bytes = new Uint8Array(out16k.buffer, out16k.byteOffset, out16k.byteLength);
-        ws.send(JSON.stringify({ type: 'input.append', input: { audio_base64: bytesToBase64(bytes) } }));
+        // raw_audio_base64: the ungated mic, for Tyger only. The echo gate muffles the user while the
+        // voice talks, which hid barge-ins from Tyger; Tyger cancels echo itself using the playback.
+        const msg = { type: 'input.append', input: { audio_base64: bytesToBase64(bytes) } };
+        if (out16k !== exact16k && document.getElementById('tyger-on').checked) {
+          msg.raw_audio_base64 = bytesToBase64(new Uint8Array(exact16k.buffer, exact16k.byteOffset, exact16k.byteLength));
+        }
+        ws.send(JSON.stringify(msg));
         frameCount++;
       } else if (ws && ws.readyState === WebSocket.OPEN) { stop('Microphone transport stalled; reconnect.'); return; }
     };

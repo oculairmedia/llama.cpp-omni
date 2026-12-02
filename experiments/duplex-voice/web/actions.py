@@ -77,6 +77,42 @@ QUESTIONS = {
     },
 }
 
+# Backchannel reaction, asked on the user's words so far while they are still talking.
+REACTION_QUESTION = {
+    "reaction": {
+        "type": "choice",
+        "instructions": "A friend is listening to the speaker and makes a short sound to show they're listening. "
+                        "Which reaction fits what the speaker has said so far?",
+        "criteria": {
+            "acknowledge": "Neutral listening: the speaker is explaining or telling something ordinary",
+            "agree": "The speaker states an opinion or point a friend would agree with",
+            "surprise": "The speaker says something unexpected, impressive, or hard to believe",
+            "empathy": "The speaker describes something bad, frustrating, sad, or painful that happened to them",
+            "thinking": "The speaker poses a problem, idea, or plan to think about",
+            "amused": "The speaker says something funny or lighthearted",
+        },
+    }
+}
+
+
+async def reaction(partial: str, session: ClientSession, timeout_s: float = 0.6) -> str:
+    """Pick a backchannel category for the user's words so far. Falls back to 'acknowledge' when the
+    words are too few, the call is slow, or it fails: a cue must never be missed or delayed."""
+    if len(partial.split()) < 3:
+        return "acknowledge"
+    body = {"model": MODEL, "state": {"speaker_so_far": partial[-600:]}, "questions": REACTION_QUESTION}
+    try:
+        async with session.post(TYPESAFE_URL, json=body, timeout=ClientTimeout(total=timeout_s),
+                                headers={"Authorization": f"Bearer {_key()}", "Content-Type": "application/json"}) as r:
+            if r.status != 200:
+                return "acknowledge"
+            a = (await r.json(content_type=None))["answers"]["reaction"]
+        # A weak pick is worse than a neutral one: emotional reactions need a clear signal.
+        return a["choice"] if a["probabilities"][a["choice"]] >= 0.5 else "acknowledge"
+    except Exception:
+        return "acknowledge"
+
+
 # ---- Code: parse numbers, times, durations from the words. ----
 _UNITS = {"zero": 0, "oh": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
           "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,

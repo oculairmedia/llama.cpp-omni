@@ -74,6 +74,8 @@ class Service:
             await ws.send_json({"type": "error", "error": "no free slots"})
             await ws.close(); return ws
         call = Call(self.free.pop(0))
+        call.stats = {"user_s": 0.0, "agent_s": 0.0, "speaking_hops": 0, "hops": 0, "max_yield": 0.0}
+        call.trace = []
         await ws.send_json({"type": "ready", "slot": call.sess.slot})
         try:
             async for msg in ws:
@@ -82,13 +84,22 @@ class Service:
                 m = json.loads(msg.data)
                 t = m.get("type")
                 if t == "user":
-                    call.user = np.concatenate([call.user, np.frombuffer(base64.b64decode(m["pcm_b64"]), "<f4")])
+                    u = np.frombuffer(base64.b64decode(m["pcm_b64"]), "<f4")
+                    call.stats["user_s"] += u.size / SR
+                    call.user = np.concatenate([call.user, u])
                 elif t == "agent":
                     pcm = np.frombuffer(base64.b64decode(m["pcm_b64"]), "<f4")
-                    call.agent = np.concatenate([call.agent, to16k(pcm, int(m.get("sr", 24000)))])
+                    a16 = to16k(pcm, int(m.get("sr", 24000)))
+                    call.stats["agent_s"] += a16.size / SR
+                    call.agent = np.concatenate([call.agent, a16])
                 elif t == "mode":
                     call.mode = "speaking" if m.get("mode") == "speaking" else "listen"
+                    if call.mode == "listen":
+                        call.agent = np.zeros(0, np.float32)   # playback finished or was cut
+                elif t == "flush":
+                    call.agent = np.zeros(0, np.float32)
                 elif t == "config":
+                    log.info("config: %s", {k: v for k, v in m.items() if k != "type"})
                     for k in ("ep_thr", "barge_thr", "bc_thr"):
                         if k in m:
                             setattr(call.sess, k, float(m[k]))
@@ -99,13 +110,18 @@ class Service:
                 # Step once per full hop of user audio; the agent channel is aligned to it.
                 while call.user.size >= HOP_N:
                     uh = call.user[:HOP_N]; call.user = call.user[HOP_N:]
+                    # The voice is synthesized faster than real time, so playback audio arrives in
+                    # bursts. Consume it one hop per mic hop, so the agent channel lines up with what
+                    # is actually playing. Keep up to 60 s queued (a long reply); never clip the front.
                     ah = call.agent[:HOP_N]; call.agent = call.agent[HOP_N:]
                     if ah.size < HOP_N:
                         ah = np.pad(ah, (0, HOP_N - ah.size))
-                    # Keep the agent buffer from drifting ahead when playback is bursty.
-                    call.agent = call.agent[-SR * 4:]
+                    call.agent = call.agent[:SR * 60]
                     await self._step(ws, call, uh, ah)
         finally:
+            log.info("call end: %s", {k: round(v, 2) if isinstance(v, float) else v for k, v in call.stats.items()})
+            if call.trace:
+                log.info("speaking trace (user dB, yield): %s", call.trace)
             call.sess.closed = True
             self.free.append(call.sess.slot)
         return ws
@@ -120,6 +136,12 @@ class Service:
             h = sorted(call.hop_ms[-50:])
             log.info("hops: median %.0f ms, p90 %.0f ms (budget 320)", h[25], h[45])
         events, finals = res[call.sess]
+        call.stats["hops"] += 1
+        if call.mode == "speaking":
+            call.stats["speaking_hops"] += 1
+            yp = max((float(e.get("yield_prob") or 0) for e in events if e.get("kind") == "FRAME"), default=0.0)
+            udb = float(frame_energy(uh).max()) if uh.size else -99.0
+            call.trace.append((round(udb, 1), round(yp, 2)))
         last_frame = None
         for ev in events:
             k = ev.get("kind")
@@ -129,6 +151,8 @@ class Service:
                 await ws.send_json({"type": "backchannel", "partial": ev.get("partial", "")})
             elif k == "FRAME":
                 last_frame = ev
+                if ev.get("yield_prob") is not None:
+                    call.stats["max_yield"] = max(call.stats["max_yield"], float(ev["yield_prob"]))
         # Silence fallback (tyger-s2s's app rule, absent from the engine): if the user spoke at least
         # MIN_SPEECH_MS and has been quiet for FALLBACK_QUIET_S with no endpoint, end the turn anyway.
         if call.mode == "listen" and not finals:
