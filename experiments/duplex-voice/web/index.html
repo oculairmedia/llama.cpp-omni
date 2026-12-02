@@ -22,6 +22,12 @@
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; background: #262626; color: #cbd5e1; }
   .badge.listen { background: #1e3a5f; color: #93c5fd; }
   .badge.speak { background: #14532d; color: #86efac; }
+  #agent { background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; font-size: 0.9rem; line-height: 1.45; max-height: 30vh; overflow-y: auto; }
+  #agent .row-ev { margin: 2px 0; }
+  #agent .k { display: inline-block; min-width: 70px; font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: .03em; }
+  #agent .heard .k { color: #93c5fd; } #agent .skip .k { color: #64748b; } #agent .start .k { color: #fbbf24; }
+  #agent .result .k { color: #86efac; } #agent .error .k { color: #fca5a5; }
+  #agent .meta2 { color: #64748b; font-size: 0.78rem; margin-left: 6px; }
   #log { background: #18181b; border: 1px solid #27272a; border-radius: 8px; padding: 12px; min-height: 240px; max-height: 55vh; overflow-y: auto; line-height: 1.5; white-space: pre-wrap; }
   .turn { margin: 0 0 8px; }
   .turn .ts { color: #64748b; font-size: 0.8rem; font-family: ui-monospace, monospace; margin-right: 6px; }
@@ -29,7 +35,7 @@
 </head>
 <body>
 <h1>MiniCPM-o 4.5 C++ CUDA Full-Duplex (F16 + Silero VAD)</h1>
-<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: mic-gate-fix-2</small></p>
+<p>Choose a voice and edit the prompt before starting the mic. <small style="color:#64748b">page build: agent-handoff-1</small></p>
 <div class="row">
   <button id="start">Start Mic</button>
   <button id="stop" class="stop" disabled>Stop</button>
@@ -104,6 +110,10 @@
   <span id="status" style="margin-left:8px;">Ready. Use headphones to avoid echo.</span>
   <span id="metrics" style="margin-left:8px;"></span>
 </div>
+<div class="row">
+  <label title="Transcribe your turns and hand real work (time, weather, lookups) to a background agent; its answer is fed back into the voice"><input type="checkbox" id="handoff" checked> Agent handoff</label>
+</div>
+<div id="agent"><span class="meta2">Agent activity appears here: what it heard, what it handed off, and the answer.</span></div>
 <div id="log"></div>
 
 <script src="/static/ort.min.js"></script>
@@ -171,6 +181,38 @@ const stateEl = document.getElementById('state');
 const metricsEl = document.getElementById('metrics');
 const meterEl = document.getElementById('meter');
 const logEl = document.getElementById('log');
+const agentEl = document.getElementById('agent');
+const handoffChk = document.getElementById('handoff');
+let agentCleared = false;
+function addAgentEvent(e) {
+  const labels = { 'handoff.heard': ['heard', 'Heard'], 'handoff.skip': ['skip', 'No tool'],
+                   'handoff.start': ['start', 'Working'], 'handoff.result': ['result', 'Answer'],
+                   'handoff.error': ['error', 'Failed'], 'handoff.config': ['skip', 'Handoff'] };
+  const [cls, label] = labels[e.type] || ['skip', e.type];
+  let body = '';
+  if (e.type === 'handoff.heard') body = `"${e.text}"`;
+  else if (e.type === 'handoff.skip') body = 'answering directly';
+  else if (e.type === 'handoff.start') body = e.task;
+  else if (e.type === 'handoff.result') body = e.answer;
+  else if (e.type === 'handoff.error') body = e.error || 'error';
+  else if (e.type === 'handoff.config') body = e.enabled ? 'on' : 'off';
+  if (!agentCleared) { agentEl.textContent = ''; agentCleared = true; }
+  const row = document.createElement('div');
+  row.className = 'row-ev ' + cls;
+  const k = document.createElement('span'); k.className = 'k'; k.textContent = label;
+  const t = document.createElement('span'); t.textContent = ' ' + body;
+  row.append(k, t);
+  if (e.seconds !== undefined) {
+    const m = document.createElement('span'); m.className = 'meta2';
+    m.textContent = `${e.seconds}s${e.tools && e.tools.length ? ' · ' + e.tools.join(', ') : ''}`;
+    row.append(m);
+  }
+  agentEl.append(row);
+  agentEl.scrollTop = agentEl.scrollHeight;
+}
+handoffChk.onchange = () => {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'handoff.config', enabled: handoffChk.checked }));
+};
 let previewAudio = null;
 
 previewBtn.onclick = () => {
@@ -285,6 +327,7 @@ startBtn.onclick = async () => {
           length_penalty: parseFloat(lengthPenaltySel.value),
           temperature: parseFloat(llmTempSel.value),
           voice_preset: voicePreset,
+          handoff: handoffChk.checked,
           ...(voicePreset === 'default' ? {} : { flow_steps: 8, flow_temperature: 0.72 })
         }
       };
@@ -303,6 +346,10 @@ startBtn.onclick = async () => {
         startBtn.classList.add('live');
         setBadge('LISTENING', 'listen');
         statusEl.textContent = `Live (scale=${listenScale}, input=${inputCtx.sampleRate}Hz). Speak anytime.`;
+      } else if (e.type && e.type.startsWith('handoff.')) {
+        addAgentEvent(e);
+      } else if (e.type === 'input.text.ack') {
+        // server confirmed an injected note; nothing to show
       } else if (e.type === 'session.closed') {
         stop(`Session closed: ${e.reason || 'unknown reason'}`);
       } else if (e.type === 'error') {

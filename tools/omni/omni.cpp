@@ -4858,6 +4858,16 @@ void omni_free(struct omni_context * ctx_omni) {
     delete ctx_omni;
 }
 
+bool omni_duplex_inject_text(struct omni_context * ctx_omni, const std::string & text) {
+    if (!ctx_omni || !ctx_omni->duplex_mode || text.empty()) return false;
+    std::lock_guard<std::mutex> lk(ctx_omni->injected_text_mtx);
+    if (ctx_omni->injected_text_queue.size() >= 8) {
+        ctx_omni->injected_text_queue.erase(ctx_omni->injected_text_queue.begin());
+    }
+    ctx_omni->injected_text_queue.push_back(text.substr(0, 1200));
+    return true;
+}
+
 bool omni_switch_token2wav_voice(struct omni_context * ctx_omni,
                                  const std::string & cache_gguf_path,
                                  const std::string & bundle_dir,
@@ -10315,6 +10325,26 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
                 delete packet;
                 dup->in_flight_prefill.fetch_sub(1);
                 dup->in_flight_cv.notify_all();
+            }
+        }
+
+        // ---- Phase 1.5: injected text notes (agent results / state) ----
+        // Runs on the thread that owns ctx_llama, after the audio unit is in the KV cache and
+        // before decode, so the next decision can use it. Framed as a system turn so the model
+        // treats it as information it can relay, not as words the user spoke.
+        {
+            std::vector<std::string> notes;
+            {
+                std::lock_guard<std::mutex> lk(ctx_omni->injected_text_mtx);
+                notes.swap(ctx_omni->injected_text_queue);
+            }
+            for (const auto & note : notes) {
+                const std::string framed =
+                    "<|im_start|>system\n" + note + "<|im_end|>\n";
+                const int before = ctx_omni->n_past;
+                eval_string(ctx_omni, params, framed.c_str(), params->n_batch, &ctx_omni->n_past, false);
+                print_with_timestamp("Duplex inject: %d tokens, n_past %d->%d: %.80s\n",
+                                     ctx_omni->n_past - before, before, ctx_omni->n_past, note.c_str());
             }
         }
 

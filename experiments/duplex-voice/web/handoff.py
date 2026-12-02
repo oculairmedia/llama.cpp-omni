@@ -1,0 +1,165 @@
+"""Agent handoff bridge for the duplex voice demo.
+
+Sits in the proxy between the browser and the voice server. It:
+  1. buffers the user's microphone audio and splits it into utterances by energy,
+  2. transcribes each utterance with the local Fluid STT service,
+  3. asks a small router (fast hosted model) whether the request needs real work,
+  4. if so, runs the voice worker in the background while the call continues,
+  5. injects a short "working on it" note, then the worker's answer, into the live duplex
+     context via the server's input.text message, so the voice model speaks it.
+
+The voice model itself cannot emit tool calls in duplex mode (no protocol support), so the
+decision is made here, on the user's own words. Every step is reported to the browser as a
+handoff.* event for the on-page activity panel.
+"""
+import asyncio
+import io
+import json
+import os
+import time
+import wave
+
+import numpy as np
+from aiohttp import ClientSession, ClientTimeout, FormData
+
+import voice_worker
+
+STT_URL = os.environ.get("VOICE_STT_URL", "http://127.0.0.1:8882/v1/audio/transcriptions")
+ROUTER_MODEL = os.environ.get("VOICE_ROUTER_MODEL", "claude-haiku-5-5")
+SR = 16000
+SPEECH_RMS = 0.004        # frame energy treated as speech (post-AGC browser audio)
+END_SILENCE_S = 0.9       # trailing quiet that ends an utterance
+MIN_SPEECH_S = 0.5        # ignore blips shorter than this
+MAX_UTTER_S = 20.0
+
+ROUTER_SYSTEM = (
+    "You route requests for a voice assistant. The assistant can chat but has no clock, "
+    "internet, or tools. Given what the user just said, decide whether it needs a background "
+    "worker that can check the current time/date or search the web (weather, news, prices, "
+    "facts it might not know, looking things up). Small talk, opinions, and general knowledge "
+    "the assistant can answer itself do NOT need the worker. Reply with JSON only: "
+    '{"handoff": true|false, "task": "<one-line task for the worker, in English>"}'
+)
+
+
+def _wav_bytes(pcm: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR)
+        w.writeframes((np.clip(pcm, -1, 1) * 32767).astype("<i2").tobytes())
+    return buf.getvalue()
+
+
+class Handoff:
+    def __init__(self, notify, inject):
+        self.notify = notify          # async (dict) -> None : send event to browser
+        self.inject = inject          # async (str) -> None  : send input.text to voice server
+        self.enabled = True
+        self.buf = []
+        self.speech_s = 0.0
+        self.silence_s = 0.0
+        self.in_speech = False
+        self.busy = set()
+        self.session = None
+
+    async def start(self):
+        self.session = ClientSession(timeout=ClientTimeout(total=60))
+
+    async def close(self):
+        for t in list(self.busy):
+            t.cancel()
+        if self.session:
+            await self.session.close()
+
+    def feed(self, pcm: np.ndarray):
+        """Feed one mic chunk (float32, 16 kHz). Cuts utterances by energy."""
+        if not self.enabled or pcm.size == 0:
+            return
+        dur = pcm.size / SR
+        rms = float(np.sqrt(np.mean(pcm ** 2)))
+        if rms >= SPEECH_RMS:
+            self.in_speech = True
+            self.silence_s = 0.0
+            self.speech_s += dur
+            self.buf.append(pcm)
+        elif self.in_speech:
+            self.silence_s += dur
+            self.buf.append(pcm)
+            if self.silence_s >= END_SILENCE_S:
+                self._flush()
+        if self.in_speech and sum(b.size for b in self.buf) / SR >= MAX_UTTER_S:
+            self._flush()
+
+    def _flush(self):
+        audio = np.concatenate(self.buf) if self.buf else np.zeros(0, np.float32)
+        speech = self.speech_s
+        self.buf, self.speech_s, self.silence_s, self.in_speech = [], 0.0, 0.0, False
+        if speech >= MIN_SPEECH_S:
+            t = asyncio.create_task(self._handle(audio))
+            self.busy.add(t)
+            t.add_done_callback(self.busy.discard)
+
+    async def _transcribe(self, audio: np.ndarray) -> str:
+        form = FormData()
+        form.add_field("file", _wav_bytes(audio), filename="u.wav", content_type="audio/wav")
+        form.add_field("response_format", "json")
+        async with self.session.post(STT_URL, data=form) as r:
+            if r.status != 200:
+                return ""
+            return ((await r.json(content_type=None)).get("text") or "").strip()
+
+    async def _route(self, text: str) -> dict:
+        headers = {"Content-Type": "application/json"}
+        if voice_worker.API_KEY:
+            headers["Authorization"] = f"Bearer {voice_worker.API_KEY}"
+        body = {"model": ROUTER_MODEL, "max_tokens": 120,
+                "messages": [{"role": "system", "content": ROUTER_SYSTEM},
+                             {"role": "user", "content": text}]}
+        async with self.session.post(voice_worker.GATEWAY, json=body, headers=headers) as r:
+            data = await r.json(content_type=None)
+        raw = (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+        start, end = raw.find("{"), raw.rfind("}")
+        try:
+            return json.loads(raw[start:end + 1]) if start >= 0 else {"handoff": False}
+        except json.JSONDecodeError:
+            return {"handoff": False}
+
+    async def _handle(self, audio: np.ndarray):
+        t0 = time.monotonic()
+        try:
+            text = await self._transcribe(audio)
+            if not text:
+                return
+            await self.notify({"type": "handoff.heard", "text": text})
+            decision = await self._route(text)
+            if not decision.get("handoff"):
+                await self.notify({"type": "handoff.skip", "text": text,
+                                   "seconds": round(time.monotonic() - t0, 2)})
+                return
+            task = str(decision.get("task") or text)[:300]
+            await self.notify({"type": "handoff.start", "task": task,
+                               "seconds": round(time.monotonic() - t0, 2)})
+            await self.inject(
+                "A background agent is now working on the user's request: " + task +
+                ". If you have not answered yet, briefly tell the user you are checking. "
+                "Do not guess the answer.")
+            result = await voice_worker.run(task)
+            elapsed = round(time.monotonic() - t0, 2)
+            if result.get("ok"):
+                await self.notify({"type": "handoff.result", "task": task,
+                                   "answer": result["answer"], "tools": result.get("tools", []),
+                                   "seconds": elapsed})
+                await self.inject(
+                    "The background agent finished. Its answer to the user's request ('" + task +
+                    "') is: " + result["answer"] +
+                    " Tell the user this answer now, naturally, in your own words.")
+            else:
+                await self.notify({"type": "handoff.error", "task": task,
+                                   "error": result.get("error", "no answer"), "seconds": elapsed})
+                await self.inject(
+                    "The background agent could not complete the user's request ('" + task +
+                    "'). Briefly tell the user you couldn't find that out.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # never let a handoff failure break the call
+            await self.notify({"type": "handoff.error", "error": f"{type(e).__name__}: {e}"[:200]})

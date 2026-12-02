@@ -447,6 +447,12 @@ struct omni_context {
     int token2wav_timesteps = 5;
     float token2wav_temperature = 1.0f;
     std::string token2wav_active_voice;
+
+    // Text notes injected into the live duplex context between audio units (agent results,
+    // state updates). Pushed by the WS handler, consumed by the duplex LLM thread before the
+    // next decode so the model can relay them in its next turn.
+    std::mutex injected_text_mtx;
+    std::vector<std::string> injected_text_queue;
     
     // 🔧 [Python Token2Wav] 使用 Python stepaudio2 库实现的 Token2Wav
     // 设置为 true 时使用 Python 实现（精度更高），false 时使用 C++ 实现
@@ -621,6 +627,10 @@ bool omni_duplex_drain_tts_audio(struct omni_context * ctx_omni,
 bool stop_speek(struct omni_context * ctx_omni);
 
 bool clean_kvcache(struct omni_context * ctx_omni);
+
+// Queue a text note for the live duplex context. Thread-safe; takes effect before the next
+// decode. Returns false if the session is not in duplex mode.
+bool omni_duplex_inject_text(struct omni_context * ctx_omni, const std::string & text);
 
 // Switch C++ Token2Wav voice stream cache in place from a pre-exported prompt_cache.gguf
 // or a PromptBundle directory without reloading encoder/flow/vocoder weights.

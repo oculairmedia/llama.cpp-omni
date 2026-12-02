@@ -1,6 +1,14 @@
 import asyncio
+import base64
+import json
+import sys
 from pathlib import Path
+
+import numpy as np
 from aiohttp import web, ClientSession, WSMsgType
+
+sys.path.insert(0, str(Path(__file__).parent))
+from handoff import Handoff  # noqa: E402
 
 UPSTREAM_DIR = Path("/opt/stacks/minicpm-duplex-poc/browser-demo/static/duplex/lib")
 HTML_PATH = Path(__file__).with_name("index.html")
@@ -13,23 +21,75 @@ async def proxy_ws(request: web.Request) -> web.WebSocketResponse:
     await ws.prepare(request)
     async with ClientSession() as client:
         async with client.ws_connect(BACKEND_WS, max_msg_size=32 * 1024 * 1024) as backend:
-            async def relay(src, dst):
-                async for msg in src:
+            send_lock = asyncio.Lock()
+
+            async def to_browser(event: dict):
+                if not ws.closed:
+                    async with send_lock:
+                        await ws.send_str(json.dumps(event))
+
+            async def to_backend_text(text: str):
+                if not backend.closed:
+                    await backend.send_str(json.dumps({"type": "input.text", "text": text}))
+
+            handoff = Handoff(notify=to_browser, inject=to_backend_text)
+            await handoff.start()
+
+            async def browser_to_backend():
+                async for msg in ws:
                     if msg.type == WSMsgType.TEXT:
-                        await dst.send_str(msg.data)
+                        try:
+                            m = json.loads(msg.data)
+                        except json.JSONDecodeError:
+                            m = None
+                        if isinstance(m, dict):
+                            t = m.get("type")
+                            # Proxy-only control: toggle agent handoff for this session.
+                            if t == "handoff.config":
+                                handoff.enabled = bool(m.get("enabled", True))
+                                await to_browser({"type": "handoff.config", "enabled": handoff.enabled})
+                                continue
+                            if t == "session.init":
+                                cfg = (m.get("payload") or {}).get("config") or {}
+                                if "handoff" in cfg:
+                                    handoff.enabled = bool(cfg.pop("handoff"))
+                                msg_data = json.dumps(m)
+                            else:
+                                msg_data = msg.data
+                            if t == "input.append":
+                                b64 = (m.get("input") or {}).get("audio_base64")
+                                if b64:
+                                    try:
+                                        handoff.feed(np.frombuffer(base64.b64decode(b64), dtype="<f4"))
+                                    except ValueError:
+                                        pass
+                            await backend.send_str(msg_data)
+                        else:
+                            await backend.send_str(msg.data)
                     elif msg.type == WSMsgType.BINARY:
-                        await dst.send_bytes(msg.data)
+                        await backend.send_bytes(msg.data)
                     elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
                         break
 
-            tasks = [
-                asyncio.create_task(relay(ws, backend)),
-                asyncio.create_task(relay(backend, ws)),
-            ]
-            _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for t in pending:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            async def backend_to_browser():
+                async for msg in backend:
+                    if msg.type == WSMsgType.TEXT:
+                        async with send_lock:
+                            await ws.send_str(msg.data)
+                    elif msg.type == WSMsgType.BINARY:
+                        await ws.send_bytes(msg.data)
+                    elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
+                        break
+
+            tasks = [asyncio.create_task(browser_to_backend()),
+                     asyncio.create_task(backend_to_browser())]
+            try:
+                _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                await handoff.close()
     return ws
 
 

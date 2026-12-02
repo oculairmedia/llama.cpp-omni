@@ -885,6 +885,23 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             msg_type = msg.at("type").get<std::string>();
         }
 
+        // input.text: inject a note (agent result, state) into the live duplex context. It is
+        // prefilled before the next decode; the model decides whether and how to say it.
+        if (msg_type == "input.text") {
+            std::string text;
+            if (msg.contains("text") && msg.at("text").is_string()) {
+                text = msg.at("text").get<std::string>();
+            }
+            const bool queued = omni_duplex_inject_text(octx, text);
+            LOG_INF("WS /backend: input.text %s (%zu chars) for session %s\n",
+                    queued ? "queued" : "rejected", text.size(), session_id.c_str());
+            json ack;
+            ack["type"] = "input.text.ack";
+            ack["queued"] = queued;
+            send_event(ack);
+            continue;
+        }
+
         if (msg_type != "input.append") {
             // Unknown or invalid type after init → fail-fast
             LOG_ERR("WS /backend: unexpected message type '%s' from session %s\n",

@@ -18,7 +18,7 @@ step "2. Clear stale minicpm-cpp-duplex record(s)"
 timeout 60 docker rm -f minicpm-cpp-duplex 2>/dev/null && echo "removed old minicpm-cpp-duplex" || echo "old record already gone"
 timeout 60 docker rm -f minicpm-cpp-duplex-f16 2>/dev/null && echo "removed stale minicpm-cpp-duplex-f16" || echo "f16 record already gone"
 
-step "3. Create F16 container (fresh, binds live in the poc dir)"
+step "3. Create Q8 container (fresh, binds live in the poc dir)"
 timeout 90 docker run -d --name minicpm-cpp-duplex-f16 \
   --network host --gpus all --restart unless-stopped --stop-timeout 60 -w /src \
   -e LD_LIBRARY_PATH=/src/build-cuda/bin \
@@ -28,7 +28,7 @@ timeout 90 docker run -d --name minicpm-cpp-duplex-f16 \
   --entrypoint /opt/nvidia/nvidia_entrypoint.sh \
   nvidia/cuda:12.8.1-devel-ubuntu24.04 \
   ./build-cuda/bin/llama-omni-server --host 127.0.0.1 --port 19060 -c 4096 \
-  -ctk q8_0 -ctv q8_0 -ngl 99 --repeat-penalty 1.05 --temp 0.7 -m /poc/MiniCPM-o-4_5-F16.gguf
+  -ctk q8_0 -ctv q8_0 -ngl 99 --repeat-penalty 1.05 --temp 0.7 -m /poc/gguf-q8/MiniCPM-o-4_5-Q8_0.gguf
 
 step "4. Health check (model load can take several minutes)"
 for i in $(seq 1 180); do
